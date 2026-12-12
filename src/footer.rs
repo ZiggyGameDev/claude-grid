@@ -520,6 +520,9 @@ fn body(
                     }
                 }
             }
+            // The input locks Tab focus (so egui doesn't move focus to a pane button that Enter
+            // would then press); swallow any Tab left over so it doesn't insert a '\t' either.
+            i.consume_key(Modifiers::NONE, Key::Tab);
             if i.consume_key(Modifiers::CTRL, Key::J) {
                 inp.text.push('\n');
             }
@@ -548,7 +551,8 @@ fn body(
                         .corner_radius(3)
                         .sense(Sense::click()),
                 );
-                if r.on_hover_text("Click to remove").clicked() {
+                crate::view::image_menu(&r, img);
+                if r.on_hover_text("Click to remove · right-click to copy").clicked() {
                     remove = Some(k);
                 }
             }
@@ -574,6 +578,7 @@ fn body(
         .hint_text(hint)
         .desired_rows(1)
         .desired_width(f32::INFINITY)
+        .lock_focus(true)
         .text_color(if bash_mode { BASH } else { Color32::from_gray(0xe8) })
         .frame(
             Frame::new()

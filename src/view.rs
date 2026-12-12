@@ -854,9 +854,34 @@ pub fn thumbs(ui: &mut Ui, images: &[Img], lightbox: &mut Option<ImageRef>) {
                     .corner_radius(4)
                     .sense(Sense::click()),
             );
+            image_menu(&r, img);
             if r.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
                 *lightbox = Some(ImageRef::Bytes(img.clone()));
             }
+        }
+    });
+}
+
+/// Right-click menu on an image widget offering to copy it to the clipboard.
+pub fn image_menu(resp: &egui::Response, img: &Img) {
+    resp.context_menu(|ui| {
+        if ui.button("Copy image").clicked() {
+            copy_image(img);
+            ui.close();
+        }
+    });
+}
+
+/// Decodes the image and puts it on the system clipboard, off the UI thread.
+pub fn copy_image(img: &Img) {
+    let bytes = img.bytes.clone();
+    std::thread::spawn(move || {
+        let Ok(decoded) = image::load_from_memory(&bytes) else { return };
+        let rgba = decoded.into_rgba8();
+        let (w, h) = rgba.dimensions();
+        let data = arboard::ImageData { width: w as usize, height: h as usize, bytes: rgba.into_raw().into() };
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_image(data);
         }
     });
 }
@@ -870,6 +895,7 @@ fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<ImageRe
                 .corner_radius(4)
                 .sense(Sense::click()),
         );
+        image_menu(&r, img);
         if r.on_hover_text(path.display().to_string()).on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
             *lightbox = Some(ImageRef::Bytes(img.clone()));
         }
@@ -881,11 +907,12 @@ fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<ImageRe
 pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
     let Some(img) = lightbox.as_ref() else { return };
     let screen = ctx.content_rect().size() * 0.9;
-    let image = match img {
-        ImageRef::Bytes(i) => egui::Image::from_bytes(i.uri.clone(), i.bytes.clone()),
-    };
+    let ImageRef::Bytes(i) = img;
+    let image = egui::Image::from_bytes(i.uri.clone(), i.bytes.clone());
     let resp = egui::Modal::new(egui::Id::unique("lightbox")).show(ctx, |ui| {
-        ui.add(image.fit_to_original_size(1.0).max_size(screen - Vec2::splat(40.0)).sense(Sense::click())).clicked()
+        let r = ui.add(image.fit_to_original_size(1.0).max_size(screen - Vec2::splat(40.0)).sense(Sense::click()));
+        image_menu(&r, i);
+        r.clicked()
     });
     if resp.inner || resp.should_close() {
         *lightbox = None;
