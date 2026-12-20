@@ -12,8 +12,45 @@ pub const RED: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x5a);
 const USER_BG: Color32 = Color32::from_gray(0x2a);
 const THUMB: Vec2 = Vec2::new(432.0, 312.0);
 
-pub enum ImageRef {
-    Bytes(Img),
+/// The zoomed-in media view: every image/video in the pane it was opened from, with one shown.
+pub struct Lightbox {
+    items: Vec<Img>,
+    index: usize,
+    /// Set until the pane's transcript has filled `items` with the rest of its media.
+    gathered: bool,
+    /// Scroll the carousel to the current item on the next frame.
+    scroll: bool,
+}
+
+impl Lightbox {
+    fn new(img: Img) -> Self {
+        Self { items: vec![img], index: 0, gathered: false, scroll: true }
+    }
+
+    /// Fills in every openable item from the session, keeping the opened one selected.
+    fn gather(&mut self, session: &Session) {
+        self.gathered = true;
+        let current = self.items[self.index].clone();
+        let mut items: Vec<Img> = Vec::new();
+        for img in session.entries.iter().flat_map(entry_images) {
+            if !items.iter().any(|i| i.uri == img.uri) {
+                items.push(img.clone());
+            }
+        }
+        if let Some(k) = items.iter().position(|i| i.uri == current.uri) {
+            self.items = items;
+            self.index = k;
+        }
+    }
+
+    fn go(&mut self, delta: isize) {
+        let n = self.items.len() as isize;
+        let k = (self.index as isize + delta).clamp(0, n - 1) as usize;
+        if k != self.index {
+            self.index = k;
+            self.scroll = true;
+        }
+    }
 }
 
 pub struct Jump {
@@ -215,11 +252,11 @@ fn group_summary(entries: &[Entry], running: bool) -> String {
     text
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
+pub fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
-fn group_ui(ui: &mut Ui, start: usize, members: &[Entry], md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, session: &Session) {
+fn group_ui(ui: &mut Ui, start: usize, members: &[Entry], md: &mut CommonMarkCache, lightbox: &mut Option<Lightbox>, session: &Session) {
     let open_id = ui.make_persistent_id(("lookup_group", start));
     let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     let running = session.status == Status::Busy && members.iter().any(|e| matches!(e, Entry::Tool { result: None, .. }));
@@ -278,7 +315,7 @@ pub fn transcript(
     ui: &mut Ui,
     session: &Session,
     md: &mut CommonMarkCache,
-    lightbox: &mut Option<ImageRef>,
+    lightbox: &mut Option<Lightbox>,
     verbose: bool,
     jump: &mut Option<Jump>,
     heights: &mut HeightCache,
@@ -372,6 +409,10 @@ pub fn transcript(
     if let Some(retry) = &session.retry {
         ui.label(RichText::new(retry).color(ACCENT).small());
     }
+    // A thumbnail in this pane was just clicked: give the lightbox the pane's other media too.
+    if let Some(lb) = lightbox.as_mut().filter(|lb| !lb.gathered) {
+        lb.gather(session);
+    }
     prompt_above.filter(|&(_, bottom)| bottom < viewport_top).map(|(i, _)| i)
 }
 
@@ -394,7 +435,7 @@ pub fn sticky_prompt(ui: &mut Ui, area: egui::Rect, session: &Session, entry: us
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Jump to this prompt").clicked()
 }
 
-fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, verbose: bool, session: &Session) {
+fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut Option<Lightbox>, verbose: bool, session: &Session) {
     let cwd = session.cwd.as_path();
     match entry {
         Entry::User { text, images } => {
@@ -557,7 +598,7 @@ fn tool_ui(
     result: Option<&ToolResult>,
     children: &[SubStep],
     md: &mut CommonMarkCache,
-    lightbox: &mut Option<ImageRef>,
+    lightbox: &mut Option<Lightbox>,
     verbose: bool,
     session: &Session,
 ) {
@@ -1048,7 +1089,7 @@ fn clip(s: &str, max: usize) -> String {
     format!("{}\n…", &s[..end])
 }
 
-pub fn thumbs(ui: &mut Ui, images: &[Img], lightbox: &mut Option<ImageRef>) {
+pub fn thumbs(ui: &mut Ui, images: &[Img], lightbox: &mut Option<Lightbox>) {
     ui.horizontal_wrapped(|ui| {
         for img in images {
             let r = ui.add(
@@ -1082,7 +1123,7 @@ pub fn play_badge(ui: &Ui, resp: &egui::Response, img: &Img) {
 }
 
 /// Click handling shared by every thumbnail: videos open in the system player, images zoom.
-fn activate(ui: &Ui, r: egui::Response, img: &Img, lightbox: &mut Option<ImageRef>) {
+fn activate(ui: &Ui, r: egui::Response, img: &Img, lightbox: &mut Option<Lightbox>) {
     play_badge(ui, &r, img);
     let r = match &img.video {
         Some(path) => r.on_hover_text(format!("Play {}", path.display())).on_hover_cursor(egui::CursorIcon::PointingHand),
@@ -1090,12 +1131,8 @@ fn activate(ui: &Ui, r: egui::Response, img: &Img, lightbox: &mut Option<ImageRe
     };
     if r.clicked() {
         match &img.video {
-            Some(path) => {
-                // explorer.exe misreads forward-slash paths and opens Documents instead.
-                let native = path.to_string_lossy().replace('/', "\\");
-                let _ = std::process::Command::new("explorer.exe").arg(native).spawn();
-            }
-            None => *lightbox = Some(ImageRef::Bytes(img.clone())),
+            Some(path) => open_video(path),
+            None => *lightbox = Some(Lightbox::new(img.clone())),
         }
     }
 }
@@ -1152,7 +1189,7 @@ pub fn copy_image(img: &Img) {
     });
 }
 
-fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<ImageRef>) {
+fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<Lightbox>) {
     ui.vertical(|ui| {
         let r = ui.add(
             egui::Image::from_bytes(img.uri.clone(), img.bytes.clone())
@@ -1169,18 +1206,120 @@ fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<ImageRe
     });
 }
 
-pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<ImageRef>) {
-    let Some(img) = lightbox.as_ref() else { return };
-    let screen = ctx.content_rect().size() * 0.9;
-    let ImageRef::Bytes(i) = img;
-    let image = egui::Image::from_bytes(i.uri.clone(), i.bytes.clone());
+pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<Lightbox>) {
+    let Some(lb) = lightbox.as_mut() else { return };
+    let (prev, next) = ctx.input_mut(|i| {
+        let prev = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) | i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+        let next = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) | i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+        (prev, next)
+    });
+    lb.go(next as isize - prev as isize);
+    let has_strip = lb.items.len() > 1;
+    let strip_w = if has_strip { LIGHTBOX_STRIP_W + 12.0 } else { 0.0 };
+    let area = ctx.content_rect().size() * 0.9 - Vec2::splat(40.0);
+    let main = Vec2::new(area.x - strip_w, area.y);
     let resp = egui::Modal::new(egui::Id::unique("lightbox")).show(ctx, |ui| {
-        let r = ui.add(image.fit_to_original_size(1.0).max_size(screen - Vec2::splat(40.0)).sense(Sense::click()));
-        image_menu(&r, i);
-        r.clicked()
+        let mut close = false;
+        ui.horizontal_top(|ui| {
+            let cur = lb.items[lb.index].clone();
+            let image = egui::Image::from_bytes(cur.uri.clone(), cur.bytes.clone()).fit_to_original_size(1.0).max_size(main).sense(Sense::click());
+            let (rect, _) = ui.allocate_exact_size(if has_strip { main } else { image_size(ui, &image, main) }, Sense::hover());
+            let r = ui.put(rect, image);
+            image_menu(&r, &cur);
+            play_badge(ui, &r, &cur);
+            if r.clicked() {
+                match &cur.video {
+                    Some(path) => open_video(path),
+                    None => close = true,
+                }
+            }
+            if has_strip {
+                let w = 22.0;
+                if lb.index > 0 && nav_arrow(ui, rect, true, w).clicked() {
+                    lb.go(-1);
+                }
+                if lb.index + 1 < lb.items.len() && nav_arrow(ui, rect, false, w).clicked() {
+                    lb.go(1);
+                }
+                ui.painter().text(
+                    rect.center_bottom() + Vec2::new(0.0, -6.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    format!("{} / {}", lb.index + 1, lb.items.len()),
+                    egui::FontId::monospace(12.0),
+                    DIM,
+                );
+                ui.separator();
+                carousel(ui, lb, main.y);
+            }
+        });
+        close
     });
     if resp.inner || resp.should_close() {
         *lightbox = None;
+    }
+}
+
+const LIGHTBOX_STRIP_W: f32 = 140.0;
+
+/// The size an image will draw at within `max`, falling back to `max` while it loads.
+fn image_size(ui: &Ui, image: &egui::Image, max: Vec2) -> Vec2 {
+    image.load_and_calc_size(ui, max).unwrap_or(max)
+}
+
+fn open_video(path: &Path) {
+    // explorer.exe misreads forward-slash paths and opens Documents instead.
+    let native = path.to_string_lossy().replace('/', "\\");
+    let _ = std::process::Command::new("explorer.exe").arg(native).spawn();
+}
+
+/// A round ‹ / › button over the left or right edge of the main lightbox image.
+fn nav_arrow(ui: &mut Ui, rect: egui::Rect, left: bool, r: f32) -> egui::Response {
+    let x = if left { rect.left() + r + 8.0 } else { rect.right() - r - 8.0 };
+    let c = egui::pos2(x, rect.center().y);
+    let resp = ui.interact(egui::Rect::from_center_size(c, Vec2::splat(r * 2.0)), ui.scope_id().with(("lightbox_nav", left)), Sense::click());
+    let p = ui.painter();
+    p.circle_filled(c, r, Color32::from_black_alpha(if resp.hovered() { 210 } else { 140 }));
+    p.text(c, egui::Align2::CENTER_CENTER, if left { "‹" } else { "›" }, egui::FontId::proportional(26.0), Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if left { "Previous (←)" } else { "Next (→)" })
+}
+
+/// The vertical strip of every openable item in the pane; clicking one shows it and centers it.
+fn carousel(ui: &mut Ui, lb: &mut Lightbox, height: f32) {
+    let scroll = std::mem::take(&mut lb.scroll);
+    let mut picked = None;
+    egui::ScrollArea::vertical().id_salt("lightbox_strip").max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_width(LIGHTBOX_STRIP_W);
+        ui.spacing_mut().item_spacing.y = 8.0;
+        for (k, img) in lb.items.iter().enumerate() {
+            let r = ui
+                .vertical_centered(|ui| {
+                    ui.add(
+                        egui::Image::from_bytes(img.uri.clone(), img.bytes.clone())
+                            .fit_to_original_size(1.0)
+                            .max_size(Vec2::new(LIGHTBOX_STRIP_W - 8.0, 110.0))
+                            .corner_radius(4)
+                            .sense(Sense::click()),
+                    )
+                })
+                .inner;
+            play_badge(ui, &r, img);
+            if k == lb.index {
+                ui.painter().rect_stroke(r.rect.expand(2.0), 4, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+                if scroll {
+                    ui.scroll_to_rect(r.rect, Some(egui::Align::Center));
+                }
+            } else if r.hovered() {
+                ui.painter().rect_stroke(r.rect.expand(2.0), 4, egui::Stroke::new(1.0, Color32::from_gray(0x77)), egui::StrokeKind::Outside);
+            }
+            image_menu(&r, img);
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                picked = Some(k);
+            }
+        }
+    });
+    if let Some(k) = picked {
+        lb.index = k;
+        lb.scroll = true;
     }
 }
 

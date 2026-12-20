@@ -2,7 +2,7 @@ use crate::feed;
 use crate::footer::{self, FooterAction, FooterCtx, InputState};
 use crate::update::{self, Handoff, PaneHandoff, Progress, TabHandoff, WindowState};
 use crate::session::{Entry, Img, Session, Status, media_for_path, transcript_exists};
-use crate::view::{self, ACCENT, DIM, ImageRef};
+use crate::view::{self, ACCENT, DIM, Lightbox};
 use egui::{Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 use egui_commonmark::CommonMarkCache;
 use serde::{Deserialize, Serialize};
@@ -179,7 +179,7 @@ pub struct App {
     tabs: Vec<Tab>,
     active: usize,
     claude_args: Vec<String>,
-    lightbox: Option<ImageRef>,
+    lightbox: Option<Lightbox>,
     file_view: Option<view::FileView>,
     focus_input: bool,
     settings: Option<(usize, TabConfig)>,
