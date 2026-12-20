@@ -951,6 +951,14 @@ pub fn take_open_file(ctx: &egui::Context) -> Option<FileView> {
     let open_outside = |p: &std::path::Path| {
         let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
     };
+    let is_html = path
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+        .unwrap_or(false);
+    if is_html && path.is_file() {
+        open_in_chrome(&path);
+        return None;
+    }
     let meta = std::fs::metadata(&path).ok()?;
     if meta.is_dir() || meta.len() > VIEWER_MAX_BYTES {
         open_outside(&path);
@@ -963,6 +971,21 @@ pub fn take_open_file(ctx: &egui::Context) -> Option<FileView> {
     }
     let lines = String::from_utf8_lossy(&bytes).lines().map(|l| l.replace('\t', "    ")).collect();
     Some(FileView { path, line, lines, scrolled: false })
+}
+
+/// Opens a local page in Chrome, falling back to the default browser if Chrome isn't installed.
+fn open_in_chrome(path: &Path) {
+    let candidates = [
+        std::env::var_os("ProgramFiles").map(|p| Path::new(&p).join(r"Google\Chrome\Application\chrome.exe")),
+        std::env::var_os("ProgramFiles(x86)").map(|p| Path::new(&p).join(r"Google\Chrome\Application\chrome.exe")),
+        std::env::var_os("LOCALAPPDATA").map(|p| Path::new(&p).join(r"Google\Chrome\Application\chrome.exe")),
+    ];
+    if let Some(chrome) = candidates.into_iter().flatten().find(|p| p.is_file()) {
+        if std::process::Command::new(chrome).arg(path).spawn().is_ok() {
+            return;
+        }
+    }
+    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
 }
 
 pub fn file_viewer_ui(ctx: &egui::Context, view: &mut Option<FileView>) {
