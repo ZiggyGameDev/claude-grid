@@ -2,7 +2,7 @@ use crate::feed;
 use crate::footer::{self, FooterAction, FooterCtx, InputState};
 use crate::update::{self, Handoff, PaneHandoff, Progress, TabHandoff, WindowState};
 use crate::session::{Entry, Img, Session, Status, media_for_path, transcript_exists};
-use crate::view::{self, ACCENT, DIM, Lightbox};
+use crate::view::{self, ACCENT, DIM, Lightbox, plural};
 use egui::{Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
 use egui_commonmark::CommonMarkCache;
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,11 @@ struct TabConfig {
     /// Per pane: whether it was mid-turn when last saved, so the next launch continues it.
     #[serde(default)]
     running: Vec<bool>,
+    /// Per pane: whether it had a session open, so "resume last setup" reopens exactly those.
+    #[serde(default)]
+    live: Vec<bool>,
+    #[serde(default)]
+    focused: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,11 +60,14 @@ struct Config {
     tabs: Vec<TabConfig>,
     active: usize,
     claude_args: Vec<String>,
+    /// When this was written (unix ms), shown in the "resume last setup?" prompt.
+    #[serde(default)]
+    saved_at: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { tabs: Vec::new(), active: 0, claude_args: vec!["--dangerously-skip-permissions".into()] }
+        Self { tabs: Vec::new(), active: 0, claude_args: vec!["--dangerously-skip-permissions".into()], saved_at: 0 }
     }
 }
 
@@ -73,6 +81,36 @@ fn new_tab_config(cwd: &std::path::Path, index: usize) -> TabConfig {
         history: Vec::new(),
         args: String::new(),
         running: Vec::new(),
+        live: Vec::new(),
+        focused: 0,
+    }
+}
+
+/// "14:32 today (25m ago)", "09:10 yesterday (1d ago)" or "2026-12-14 09:10 (6d ago)".
+fn when(t: std::time::SystemTime) -> String {
+    let secs = t.elapsed().unwrap_or_default().as_secs();
+    let ago = match secs / 60 {
+        0 => "just now".to_string(),
+        m @ 1..=59 => format!("{m}m ago"),
+        m @ 60..=1439 => format!("{}h {}m ago", m / 60, m % 60),
+        m => format!("{}d ago", m / 1440),
+    };
+    let day = |t: std::time::SystemTime| (update::unix_ms(t) as i64 / 1000 + crate::log::local_offset_secs()).div_euclid(86_400);
+    let days_back = day(std::time::SystemTime::now()) - day(t);
+    let date = match days_back {
+        0 => "today".to_string(),
+        1 => "yesterday".to_string(),
+        _ => crate::log::date(t),
+    };
+    format!("{} {date} ({ago})", crate::log::clock(t))
+}
+
+/// Whether a pane had a session open when the app last saved. Older state files lack the flag,
+/// so fall back to whether it has a conversation to resume.
+fn pane_was_live(tab: &Tab, i: usize) -> bool {
+    match tab.cfg.live.get(i) {
+        Some(live) => *live,
+        None => tab.panes[i].saved_id.is_some(),
     }
 }
 
@@ -129,7 +167,8 @@ impl Tab {
                 ..Default::default()
             })
             .collect();
-        Self { cfg, panes, focused: 0, zoomed: None, recent: None, recent_at: None }
+        let focused = cfg.focused.min(3);
+        Self { cfg, panes, focused, zoomed: None, recent: None, recent_at: None }
     }
 
     fn recent_sessions(&mut self, ctx: &egui::Context) -> Option<Vec<crate::session::PastSession>> {
@@ -202,7 +241,10 @@ pub struct App {
     /// The claimed handoff file and frames drawn since; deleting it releases the old instance.
     claimed: Option<(PathBuf, u32)>,
     start_minimized: bool,
-    resumed_running: bool,
+    /// The "resume last setup?" prompt on a fresh launch, with the highlighted option.
+    startup_choice: Option<usize>,
+    /// When the state file was last written by the previous run.
+    last_saved: Option<std::time::SystemTime>,
 }
 
 struct HandingOff {
@@ -218,6 +260,11 @@ impl App {
             .unwrap_or_default();
         let tabs: Vec<Tab> = cfg.tabs.into_iter().map(Tab::new).collect();
         let active = cfg.active.min(tabs.len().saturating_sub(1));
+        // Older state files lack the stamp; the file's own modified time is close enough.
+        let last_saved = (cfg.saved_at > 0)
+            .then(|| update::from_unix_ms(cfg.saved_at))
+            .or_else(|| std::fs::metadata(config_path()).and_then(|m| m.modified()).ok());
+        let fresh_launch = handoff.is_none() && !tabs.is_empty() && !std::env::args().any(|a| a == "--prompt");
         let start_minimized = handoff.as_ref().and_then(|(h, _)| h.window.as_ref()).is_some_and(|w| w.minimized);
         let (restore, claimed) = match handoff {
             Some((h, path)) => (Some(h), Some((path, 0))),
@@ -244,24 +291,122 @@ impl App {
             restore,
             claimed,
             start_minimized,
-            resumed_running: false,
+            startup_choice: fresh_launch.then_some(0),
+            last_saved,
         }
     }
 
-    /// Restart the panes that were mid-turn when the app last closed, and tell them to carry on.
-    fn resume_running(&mut self, ctx: &egui::Context) {
+    /// Draw the launch prompt while it is open; returns whether it is (and so owns the keys).
+    fn startup_ui(&mut self, ctx: &egui::Context) -> bool {
+        let Some(mut sel) = self.startup_choice else { return false };
+        let (up, down, enter, esc) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if up || down {
+            sel = 1 - sel;
+        }
+        let sessions: usize = self
+            .tabs
+            .iter()
+            .map(|t| (0..t.panes.len()).filter(|&i| pane_was_live(t, i)).count())
+            .sum();
+        let running: Vec<String> = self
+            .tabs
+            .iter()
+            .flat_map(|t| {
+                (0..t.panes.len())
+                    .filter(|&i| t.cfg.running.get(i).copied().unwrap_or(false) && t.panes[i].saved_id.is_some())
+                    .map(move |i| format!("{} · {}", t.cfg.name, PANE_LABELS[i]))
+            })
+            .collect();
+        let mut clicked = None;
+        egui::Modal::new(egui::Id::unique("startup-choice")).show(ctx, |ui| {
+            ui.set_min_width(480.0);
+            ui.set_max_width(480.0);
+            ui.label(RichText::new("Welcome back").heading().color(Color32::WHITE));
+            ui.add_space(4.0);
+            if let Some(t) = self.last_saved {
+                ui.label(RichText::new(format!("Last setup from {}", when(t))).color(Color32::from_gray(0xcc)));
+            }
+            ui.label(RichText::new(format!(
+                "{} · {}",
+                plural(self.tabs.len(), "tab", "tabs"),
+                plural(sessions, "session", "sessions")
+            )).color(DIM));
+            if !running.is_empty() {
+                ui.add_space(6.0);
+                let head = "Mid-task when closed (resuming continues the work):";
+                ui.label(RichText::new(head).color(DONE));
+                for r in &running {
+                    ui.label(RichText::new(format!("  • {r}")).color(DONE));
+                }
+            }
+            ui.add_space(12.0);
+            let options = [
+                ("Resume last setup", "Reopen every tab and continue each conversation.", "Enter"),
+                ("Start fresh", "Open an empty window. The old setup is saved to state.prev.json.", "Esc"),
+            ];
+            for (i, (title, detail, key)) in options.into_iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(vec2(480.0, 52.0), Sense::click());
+                if resp.hovered() {
+                    sel = i;
+                }
+                let active = sel == i;
+                let fill = if active { Color32::from_gray(0x26) } else { Color32::from_gray(0x18) };
+                let stroke = if active { Stroke::new(1.5, ACCENT) } else { Stroke::new(1.0, BORDER) };
+                ui.painter().rect(rect, 6, fill, stroke, egui::StrokeKind::Inside);
+                let p = ui.painter();
+                p.text(rect.left_top() + vec2(14.0, 9.0), Align2::LEFT_TOP, title, FontId::proportional(15.0), Color32::WHITE);
+                p.text(rect.left_top() + vec2(14.0, 30.0), Align2::LEFT_TOP, detail, FontId::proportional(12.0), DIM);
+                p.text(rect.right_center() - vec2(14.0, 0.0), Align2::RIGHT_CENTER, key, FontId::monospace(12.0), DIM);
+                if resp.clicked() {
+                    clicked = Some(i);
+                }
+                ui.add_space(6.0);
+            }
+        });
+        let choice = clicked.or(if esc { Some(1) } else if enter { Some(sel) } else { None });
+        self.startup_choice = Some(sel);
+        match choice {
+            Some(0) => {
+                self.startup_choice = None;
+                self.resume_last_setup(ctx);
+            }
+            Some(_) => {
+                self.startup_choice = None;
+                log!("startup: starting fresh");
+                let path = config_path();
+                let _ = std::fs::copy(&path, path.with_file_name("state.prev.json"));
+                self.tabs.clear();
+                self.active = 0;
+                self.dirty = true;
+            }
+            None => {}
+        }
+        true
+    }
+
+    /// Reopen every pane that had a session at last close; ones that were mid-turn carry on.
+    fn resume_last_setup(&mut self, ctx: &egui::Context) {
         let active = self.active;
         let focused: Vec<usize> = self.tabs.iter().map(|t| t.focused).collect();
         for ti in 0..self.tabs.len() {
             for pi in 0..self.tabs[ti].panes.len() {
                 let tab = &self.tabs[ti];
-                if !tab.cfg.running.get(pi).copied().unwrap_or(false) || tab.panes[pi].saved_id.is_none() {
+                if !pane_was_live(tab, pi) {
                     continue;
                 }
-                log!("startup: resuming {} {} (was running at close)", tab.cfg.name, PANE_LABELS[pi]);
+                let resume = tab.panes[pi].saved_id.is_some();
+                let running = resume && tab.cfg.running.get(pi).copied().unwrap_or(false);
+                log!("startup: reopening {} {} (resume {resume}, running {running})", tab.cfg.name, PANE_LABELS[pi]);
                 self.active = ti;
-                self.apply(pi, PaneAction::Start { resume: true }, ctx);
-                if let Some(s) = self.tabs[ti].panes[pi].session.as_mut() {
+                self.apply(pi, PaneAction::Start { resume }, ctx);
+                if running && let Some(s) = self.tabs[ti].panes[pi].session.as_mut() {
                     s.send("Claude Grid was closed while you were working. Continue where you left off.".into(), Vec::new());
                 }
             }
@@ -270,6 +415,7 @@ impl App {
             tab.focused = f;
         }
         self.active = active;
+        self.focus_input = true;
     }
 
     /// What would be interrupted if the app restarted into a new build right now.
@@ -498,6 +644,8 @@ impl App {
             .tabs
             .iter()
             .map(|t| TabConfig {
+                live: t.panes.iter().map(|p| p.session.as_ref().is_some_and(|s| s.status != Status::Exited)).collect(),
+                focused: t.focused,
                 running: t.panes.iter().map(|p| p.session.as_ref().is_some_and(|s| s.status == Status::Busy)).collect(),
                 sessions: t
                     .panes
@@ -513,7 +661,12 @@ impl App {
                 ..t.cfg.clone()
             })
             .collect();
-        let cfg = Config { tabs, active: self.active, claude_args: self.claude_args.clone() };
+        let cfg = Config {
+            tabs,
+            active: self.active,
+            claude_args: self.claude_args.clone(),
+            saved_at: update::unix_ms(std::time::SystemTime::now()),
+        };
         self.dirty = false;
         let Ok(json) = serde_json::to_string_pretty(&cfg) else { return };
         write_state(json, wait);
@@ -1651,11 +1804,9 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
-        if !self.resumed_running {
-            self.resumed_running = true;
-            if self.restore.is_none() && self.claimed.is_none() {
-                self.resume_running(&ctx);
-            }
+        if self.startup_ui(&ctx) {
+            // Keep the choice modal in charge of the keyboard until it is answered.
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))));
         }
         if let Some(prompt) = self.autostart.take_if(|_| !self.tabs.is_empty()) {
             self.apply(0, PaneAction::Start { resume: false }, &ctx);

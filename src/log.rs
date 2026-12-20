@@ -98,3 +98,10 @@ pub fn clock(t: SystemTime) -> String {
     let rem = secs.rem_euclid(86_400);
     format!("{:02}:{:02}", rem / 3600, rem % 3600 / 60)
 }
+
+/// Local date of `t` as `YYYY-MM-DD`.
+pub fn date(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 + local_offset_secs();
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
