@@ -1128,11 +1128,13 @@ fn card_keys(ui: &mut Ui, enabled: bool, text_focused: bool) -> Keys {
     ui.input_mut(|i| {
         k.esc = i.consume_key(Modifiers::NONE, Key::Escape);
         k.enter = i.consume_key(Modifiers::NONE, Key::Enter);
+        // The card's text boxes are single-line, so Up/Down keep moving between options even
+        // while typing in one.
+        k.up = i.consume_key(Modifiers::NONE, Key::ArrowUp);
+        k.down = i.consume_key(Modifiers::NONE, Key::ArrowDown);
         if text_focused {
             return;
         }
-        k.up = i.consume_key(Modifiers::NONE, Key::ArrowUp);
-        k.down = i.consume_key(Modifiers::NONE, Key::ArrowDown);
         k.space = i.consume_key(Modifiers::NONE, Key::Space);
         let nums = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
         for (n, key) in nums.iter().enumerate() {
@@ -1150,6 +1152,20 @@ fn permission_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md:
         "AskUserQuestion" => question_card(ui, inp, session, focused),
         "ExitPlanMode" => plan_card(ui, inp, session, md, focused),
         _ => tool_card(ui, inp, session, md, focused),
+    }
+}
+
+/// Landing on a card's free-text option focuses its box so typing goes straight in; leaving it
+/// hands focus back so number keys and Space pick options again.
+fn sync_text_focus(ui: &mut Ui, prev_sel: usize, sel: usize, text_idx: usize, text_id: egui::Id) {
+    if sel == prev_sel {
+        return;
+    }
+    if sel == text_idx {
+        ui.memory_mut(|m| m.request_focus(text_id));
+        ui.ctx().request_repaint();
+    } else if ui.memory(|m| m.has_focus(text_id)) {
+        ui.memory_mut(|m| m.surrender_focus(text_id));
     }
 }
 
@@ -1176,6 +1192,7 @@ fn tool_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut 
     let text_id = ui.make_persistent_id(("deny", &req.request_id));
     let text_focused = ui.memory(|m| m.has_focus(text_id));
     let keys = card_keys(ui, focused, text_focused);
+    let prev_sel = inp.card_sel;
     let title = format!("{}({})", req.tool_name, view::tool_summary(&req.tool_name, &req.input));
     let input = req.input.clone();
     let tool = req.tool_name.clone();
@@ -1219,6 +1236,7 @@ fn tool_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut 
     if keys.down {
         inp.card_sel = (inp.card_sel + 1).min(deny_idx);
     }
+    sync_text_focus(ui, prev_sel, inp.card_sel, deny_idx, text_id);
     if let Some(n) = pick {
         inp.card_sel = n;
         if n == deny_idx {
@@ -1248,6 +1266,7 @@ fn plan_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut 
     let text_id = ui.make_persistent_id(("plan", &req.request_id));
     let text_focused = ui.memory(|m| m.has_focus(text_id));
     let keys = card_keys(ui, focused, text_focused);
+    let prev_sel = inp.card_sel;
     let options = ["Yes, and auto-accept edits", "Yes, and manually approve edits", "No, keep planning"];
     let mut pick = keys.num.filter(|n| *n < options.len());
     card_frame(ui, "Ready to code? Here is Claude's plan:", |ui| {
@@ -1272,6 +1291,7 @@ fn plan_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut 
     if keys.down {
         inp.card_sel = (inp.card_sel + 1).min(2);
     }
+    sync_text_focus(ui, prev_sel, inp.card_sel, 2, text_id);
     if pick == Some(2) {
         inp.card_sel = 2;
         ui.memory_mut(|m| m.request_focus(text_id));
@@ -1340,6 +1360,7 @@ fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focus
     let text_id = ui.make_persistent_id(("other", &req.request_id, qi));
     let text_focused = ui.memory(|m| m.has_focus(text_id));
     let keys = card_keys(ui, focused, text_focused);
+    let prev_sel = inp.card_sel;
     let mut pick = keys.num.filter(|n| *n <= other_idx);
     let progress = if questions.len() > 1 { format!("  ({}/{})", qi + 1, questions.len()) } else { String::new() };
     card_frame(ui, &format!("☐ {header}{progress}"), |ui| {
@@ -1368,6 +1389,7 @@ fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focus
     if keys.down {
         inp.card_sel = (inp.card_sel + 1).min(other_idx);
     }
+    sync_text_focus(ui, prev_sel, inp.card_sel, other_idx, text_id);
     if keys.esc {
         session.answer_permission(false, None, false, "The user declined to answer the question.");
         inp.q_answers.clear();
@@ -1390,6 +1412,7 @@ fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focus
             return;
         }
         inp.q_answers[qi] = vec![n];
+        inp.q_other[qi].clear();
     } else if keys.space && multi && inp.card_sel < other_idx {
         let n = inp.card_sel;
         let a = &mut inp.q_answers[qi];
@@ -1401,6 +1424,13 @@ fn question_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, focus
         return;
     } else if keys.enter && !multi && inp.card_sel < other_idx {
         inp.q_answers[qi] = vec![inp.card_sel];
+        inp.q_other[qi].clear();
+    } else if keys.enter && !multi && inp.card_sel == other_idx {
+        // Enter in the "type something else" box sends the typed answer in place of any option.
+        if inp.q_other[qi].trim().is_empty() {
+            return;
+        }
+        inp.q_answers[qi].clear();
     } else if !keys.enter {
         return;
     }
