@@ -45,6 +45,9 @@ struct TabConfig {
     history: Vec<String>,
     #[serde(default)]
     args: String,
+    /// Per pane: whether it was mid-turn when last saved, so the next launch continues it.
+    #[serde(default)]
+    running: Vec<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,6 +72,7 @@ fn new_tab_config(cwd: &std::path::Path, index: usize) -> TabConfig {
         sessions: vec![None; 4],
         history: Vec::new(),
         args: String::new(),
+        running: Vec::new(),
     }
 }
 
@@ -198,6 +202,7 @@ pub struct App {
     /// The claimed handoff file and frames drawn since; deleting it releases the old instance.
     claimed: Option<(PathBuf, u32)>,
     start_minimized: bool,
+    resumed_running: bool,
 }
 
 struct HandingOff {
@@ -239,7 +244,32 @@ impl App {
             restore,
             claimed,
             start_minimized,
+            resumed_running: false,
         }
+    }
+
+    /// Restart the panes that were mid-turn when the app last closed, and tell them to carry on.
+    fn resume_running(&mut self, ctx: &egui::Context) {
+        let active = self.active;
+        let focused: Vec<usize> = self.tabs.iter().map(|t| t.focused).collect();
+        for ti in 0..self.tabs.len() {
+            for pi in 0..self.tabs[ti].panes.len() {
+                let tab = &self.tabs[ti];
+                if !tab.cfg.running.get(pi).copied().unwrap_or(false) || tab.panes[pi].saved_id.is_none() {
+                    continue;
+                }
+                log!("startup: resuming {} {} (was running at close)", tab.cfg.name, PANE_LABELS[pi]);
+                self.active = ti;
+                self.apply(pi, PaneAction::Start { resume: true }, ctx);
+                if let Some(s) = self.tabs[ti].panes[pi].session.as_mut() {
+                    s.send("Claude Grid was closed while you were working. Continue where you left off.".into(), Vec::new());
+                }
+            }
+        }
+        for (tab, f) in self.tabs.iter_mut().zip(focused) {
+            tab.focused = f;
+        }
+        self.active = active;
     }
 
     /// What would be interrupted if the app restarted into a new build right now.
@@ -468,6 +498,7 @@ impl App {
             .tabs
             .iter()
             .map(|t| TabConfig {
+                running: t.panes.iter().map(|p| p.session.as_ref().is_some_and(|s| s.status == Status::Busy)).collect(),
                 sessions: t
                     .panes
                     .iter()
@@ -496,7 +527,12 @@ impl App {
                 s.set_visible(!minimized && ti == self.active && tab.zoomed.is_none_or(|z| z == pi));
                 let before = s.session_id.clone();
                 let was_unseen = s.unseen;
+                let was_busy = s.status == Status::Busy;
                 s.poll();
+                // Keep the saved "running" flags current, so a crash or close mid-turn is resumed.
+                if (s.status == Status::Busy) != was_busy {
+                    self.dirty = true;
+                }
                 needs_attention |= s.unseen && !was_unseen;
                 if s.session_id != before && s.entries.iter().any(|e| matches!(e, Entry::User { .. })) {
                     pane.saved_id = s.session_id.clone();
@@ -1613,6 +1649,12 @@ impl eframe::App for App {
                 self.claimed = None;
             } else {
                 ctx.request_repaint();
+            }
+        }
+        if !self.resumed_running {
+            self.resumed_running = true;
+            if self.restore.is_none() && self.claimed.is_none() {
+                self.resume_running(&ctx);
             }
         }
         if let Some(prompt) = self.autostart.take_if(|_| !self.tabs.is_empty()) {
