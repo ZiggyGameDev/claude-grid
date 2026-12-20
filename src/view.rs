@@ -470,14 +470,28 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
         Entry::Error(t) => {
             ui.label(RichText::new(t).color(RED).monospace().small());
         }
-        Entry::Done { duration_ms, turns } => {
+        Entry::Done { duration_ms, turns, at } => {
             let secs = *duration_ms as f64 / 1000.0;
             let time = if secs >= 60.0 {
                 format!("{}m {:.0}s", (secs / 60.0) as u64, secs % 60.0)
             } else {
                 format!("{secs:.1}s")
             };
-            ui.label(RichText::new(format!("✻ Done in {time} · {}", plural(*turns as usize, "turn", "turns"))).color(DIM).small());
+            // Only drawn while its pane is on screen, so the "ago" text only ticks for the open tab.
+            let elapsed = at.elapsed().unwrap_or_default().as_secs();
+            let mins = elapsed / 60;
+            let since = match mins {
+                0 => "just now".to_string(),
+                1..=59 => format!("{mins}m ago"),
+                _ => format!("{}h {}m ago", mins / 60, mins % 60),
+            };
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(60 - elapsed % 60));
+            let text = format!(
+                "✻ Done in {time} · {} · finished {} ({since})",
+                plural(*turns as usize, "turn", "turns"),
+                crate::log::clock(*at)
+            );
+            ui.label(RichText::new(text).color(DIM).small());
         }
     }
 }

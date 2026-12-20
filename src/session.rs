@@ -120,7 +120,7 @@ pub enum Entry {
     Bash { command: String, output: String },
     Info(String),
     Error(String),
-    Done { duration_ms: u64, turns: u64 },
+    Done { duration_ms: u64, turns: u64, at: std::time::SystemTime },
 }
 
 pub struct SubStep {
@@ -242,6 +242,12 @@ pub struct Session {
     interrupted: bool,
     pending_rewind: Option<(String, bool)>,
     visible: Arc<AtomicBool>,
+    /// `!` shell commands still running; their output goes into the next prompt's context.
+    bash_running: usize,
+    /// Show the "── resumed ──" marker after loaded history (off when a self-update resumes).
+    pub resume_marker: bool,
+    /// Appended after resumed history, e.g. the last "Done" line carried over a self-update.
+    pub restore_tail: Vec<Entry>,
 }
 
 impl Session {
@@ -302,6 +308,9 @@ impl Session {
             interrupted: false,
             pending_rewind: None,
             visible: Arc::new(AtomicBool::new(true)),
+            bash_running: 0,
+            resume_marker: true,
+            restore_tail: Vec::new(),
         };
 
         if let Some(id) = resume {
@@ -374,6 +383,7 @@ impl Session {
     fn apply_history(&mut self, lines: Vec<Value>) {
         self.loading_history = false;
         if lines.is_empty() {
+            self.entries.append(&mut self.restore_tail);
             return;
         }
         let live = std::mem::take(&mut self.entries);
@@ -386,7 +396,10 @@ impl Session {
                 _ => {}
             }
         }
-        self.entries.push(Entry::Info("── resumed ──".into()));
+        self.entries.append(&mut self.restore_tail);
+        if self.resume_marker {
+            self.entries.push(Entry::Info("── resumed ──".into()));
+        }
         let offset = self.entries.len();
         self.tool_index.extend(live_index.into_iter().map(|(id, i)| (id, i + offset)));
         self.user_marks.extend(live_marks.into_iter().map(|(i, id)| (i + offset, id)));
@@ -411,6 +424,7 @@ impl Session {
                     }
                 }
                 Incoming::Bash(command, output) => {
+                    self.bash_running = self.bash_running.saturating_sub(1);
                     self.bash_context.push(format!(
                         "<bash-input>{command}</bash-input>\n<bash-stdout>{output}</bash-stdout>"
                     ));
@@ -635,6 +649,7 @@ impl Session {
                 self.entries.push(Entry::Done {
                     duration_ms: v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
                     turns: v.get("num_turns").and_then(Value::as_u64).unwrap_or(0),
+                    at: std::time::SystemTime::now(),
                 });
             }
             _ => {}
@@ -1045,6 +1060,35 @@ impl Session {
         }
     }
 
+    /// Re-apply a model and permission mode after a self-update, without transcript notes.
+    pub fn restore_settings(&mut self, model: Option<&str>, mode: Option<&str>) {
+        if let Some(model) = model {
+            self.control(json!({"subtype": "set_model", "model": model}));
+            self.model_choice = Some(model.to_string());
+        }
+        if let Some(mode) = mode {
+            self.control(json!({"subtype": "set_permission_mode", "mode": mode}));
+            self.permission_mode = mode.to_string();
+        }
+    }
+
+    /// Why restarting this session now would interrupt something, if it would.
+    pub fn busy_reason(&self) -> Option<&'static str> {
+        match () {
+            _ if self.status == Status::Exited => None,
+            _ if self.status == Status::Busy || self.status == Status::Starting => Some("working"),
+            _ if !self.pending.is_empty() => Some("waiting on a prompt"),
+            _ if !self.queued.is_empty() => Some("has queued messages"),
+            _ if !self.background.is_empty() => Some("has background tasks"),
+            _ if self.bash_running > 0 => Some("running a shell command"),
+            _ if self.side.iter().any(|q| q.answer.is_none()) => Some("answering a side question"),
+            _ if self.loading_history => Some("loading history"),
+            _ if self.pending_rewind.is_some() => Some("rewinding"),
+            _ if self.retry.is_some() => Some("retrying a request"),
+            _ => None,
+        }
+    }
+
     pub fn info(&mut self, text: String) {
         self.entries.push(Entry::Info(text));
     }
@@ -1055,6 +1099,7 @@ impl Session {
     }
 
     pub fn run_bash(&mut self, command: String) {
+        self.bash_running += 1;
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let cwd = self.cwd.clone();

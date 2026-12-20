@@ -1,5 +1,6 @@
 use crate::feed;
 use crate::footer::{self, FooterAction, FooterCtx, InputState};
+use crate::update::{self, Handoff, PaneHandoff, Progress, TabHandoff, WindowState};
 use crate::session::{Entry, Img, Session, Status, media_for_path, transcript_exists};
 use crate::view::{self, ACCENT, DIM, ImageRef};
 use egui::{Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
@@ -11,6 +12,8 @@ const BG: Color32 = Color32::from_gray(0x0c);
 const PANE_BG: Color32 = Color32::from_gray(0x0c);
 const BORDER: Color32 = Color32::from_gray(0x2a);
 const FOCUS: Color32 = Color32::from_rgb(0x3b, 0x78, 0xff);
+/// Dot on a tab or pane that finished its work but hasn't been clicked since.
+const DONE: Color32 = Color32::from_rgb(0xe5, 0xc0, 0x7b);
 const GAP: f32 = 4.0;
 /// Width of each of the minimise / maximise / close buttons in the tab bar.
 const CHROME_BTN_W: f32 = 46.0;
@@ -78,6 +81,10 @@ fn config_path() -> PathBuf {
         return PathBuf::from(p);
     }
     dirs::config_dir().unwrap_or_default().join("claude-grid").join("state.json")
+}
+
+pub fn config_dir() -> PathBuf {
+    config_path().parent().map(PathBuf::from).unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -176,16 +183,41 @@ pub struct App {
     click_refocus: bool,
     autostart: Option<String>,
     transcript_rects: Vec<Rect>,
+    /// Watches for a new build of the exe; see `update.rs`.
+    updater: Option<update::Watcher>,
+    last_input: std::time::Instant,
+    /// Since when nothing has stood in the way of installing a ready update.
+    update_clear_since: Option<std::time::Instant>,
+    /// The user clicked the update badge: skip the wait for them to pause.
+    update_now: bool,
+    handing_off: Option<HandingOff>,
+    /// Set once the new instance has taken over; this one only waits to close.
+    handed_off: bool,
+    /// A handoff from the previous instance, applied on the first frame.
+    restore: Option<Handoff>,
+    /// The claimed handoff file and frames drawn since; deleting it releases the old instance.
+    claimed: Option<(PathBuf, u32)>,
+    start_minimized: bool,
+}
+
+struct HandingOff {
+    child: std::process::Child,
+    started: std::time::Instant,
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context, handoff: Option<(Handoff, PathBuf)>) -> Self {
         let cfg: Config = std::fs::read_to_string(config_path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let tabs: Vec<Tab> = cfg.tabs.into_iter().map(Tab::new).collect();
         let active = cfg.active.min(tabs.len().saturating_sub(1));
+        let start_minimized = handoff.as_ref().and_then(|(h, _)| h.window.as_ref()).is_some_and(|w| w.minimized);
+        let (restore, claimed) = match handoff {
+            Some((h, path)) => (Some(h), Some((path, 0))),
+            None => (None, None),
+        };
         Self {
             tabs,
             active,
@@ -196,9 +228,231 @@ impl App {
             settings: None,
             dirty: false,
             click_refocus: false,
-            autostart: std::env::args().skip_while(|a| a != "--prompt").nth(1),
+            autostart: if restore.is_some() { None } else { std::env::args().skip_while(|a| a != "--prompt").nth(1) },
             transcript_rects: Vec::new(),
+            updater: update::Watcher::start(ctx),
+            last_input: std::time::Instant::now(),
+            update_clear_since: None,
+            update_now: false,
+            handing_off: None,
+            handed_off: false,
+            restore,
+            claimed,
+            start_minimized,
         }
+    }
+
+    /// What would be interrupted if the app restarted into a new build right now.
+    fn update_blockers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            for (pi, p) in tab.panes.iter().enumerate() {
+                let who = format!("{} · {}", tab.cfg.name, PANE_LABELS[pi]);
+                if let Some(why) = p.session.as_ref().and_then(|s| s.busy_reason()) {
+                    out.push(format!("{who} is {why}"));
+                }
+                if !p.attachments.is_empty() {
+                    out.push(format!("{who} has an unsent attachment"));
+                }
+                if p.inp.pending_send.is_some() {
+                    out.push(format!("{who} is starting"));
+                }
+            }
+        }
+        if self.settings.is_some() {
+            out.push("Tab settings are open".into());
+        }
+        out
+    }
+
+    /// Install a ready update once nothing is in flight and the user has paused, or follow a
+    /// handoff that is already under way.
+    fn drive_update(&mut self, ctx: &egui::Context) {
+        use std::time::{Duration, Instant};
+        if self.handed_off {
+            return;
+        }
+        if let Some(h) = self.handing_off.as_mut() {
+            let pid = h.child.id();
+            let exited = matches!(h.child.try_wait(), Ok(Some(_)));
+            let waited = h.started.elapsed();
+            match update::progress(pid) {
+                Progress::Done => {
+                    log!("update: new instance (pid {pid}) is up, closing");
+                    self.handed_off = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                Progress::Unclaimed if exited || waited > Duration::from_secs(30) => self.take_back(ctx, "never started"),
+                Progress::Starting if exited => self.take_back(ctx, "exited while starting"),
+                Progress::Starting if waited > Duration::from_secs(90) => self.take_back(ctx, "hung while starting"),
+                _ => {}
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        if !self.updater.as_ref().is_some_and(|w| w.ready()) {
+            self.update_clear_since = None;
+            return;
+        }
+        if !self.update_blockers().is_empty() {
+            self.update_clear_since = None;
+            ctx.request_repaint_after(Duration::from_secs(2));
+            return;
+        }
+        let clear_for = self.update_clear_since.get_or_insert_with(Instant::now).elapsed();
+        let (minimized, focused) = ctx.input(|i| (i.viewport().minimized == Some(true), i.viewport().focused != Some(false)));
+        // Never restart under someone actively using the window: in the foreground wait for a
+        // longer pause, since a restart resets scroll positions and open popups.
+        let (quiet, settle) = match () {
+            _ if self.update_now => (Duration::ZERO, Duration::ZERO),
+            _ if minimized || !focused => (Duration::from_secs(3), Duration::from_secs(3)),
+            _ => (Duration::from_secs(20), Duration::from_secs(3)),
+        };
+        let idle = self.last_input.elapsed();
+        if idle >= quiet && clear_for >= settle {
+            self.start_handoff(ctx);
+        } else {
+            ctx.request_repaint_after(quiet.saturating_sub(idle).max(settle.saturating_sub(clear_for)).max(Duration::from_millis(250)));
+        }
+    }
+
+    fn snapshot(&self, ctx: &egui::Context) -> Handoff {
+        let window = ctx.input(|i| {
+            let v = i.viewport();
+            Some(WindowState {
+                pos: v.outer_rect?.min.into(),
+                size: v.inner_rect?.size().into(),
+                maximized: v.maximized.unwrap_or(false),
+                minimized: v.minimized.unwrap_or(false),
+                focused: v.focused.unwrap_or(true),
+            })
+        });
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| TabHandoff {
+                id: tab.cfg.id,
+                focused: tab.focused,
+                zoomed: tab.zoomed,
+                panes: tab
+                    .panes
+                    .iter()
+                    .map(|p| {
+                        let s = p.session.as_ref().filter(|s| s.status != Status::Exited);
+                        let done = s.and_then(|s| {
+                            s.entries.iter().rev().find_map(|e| match e {
+                                Entry::Done { duration_ms, turns, at } => Some(Some((*duration_ms, *turns, update::unix_ms(*at)))),
+                                Entry::User { .. } => Some(None),
+                                _ => None,
+                            })?
+                        });
+                        PaneHandoff {
+                            live: s.is_some(),
+                            session_id: s
+                                .filter(|s| s.entries.iter().any(|e| matches!(e, Entry::User { .. })))
+                                .and_then(|s| s.session_id.clone()),
+                            unseen: s.is_some_and(|s| s.unseen),
+                            draft: p.inp.text.clone(),
+                            color: p.inp.color.map(|c| c.to_array()),
+                            model_choice: s.and_then(|s| s.model_choice.clone()),
+                            permission_mode: s.map(|s| s.permission_mode.clone()),
+                            bash_context: s.map(|s| s.bash_context.clone()).unwrap_or_default(),
+                            done,
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        Handoff { window, active: self.active, tabs }
+    }
+
+    fn start_handoff(&mut self, ctx: &egui::Context) {
+        let Some(exe) = self.updater.as_ref().map(|w| w.exe.clone()) else { return };
+        let handoff = self.snapshot(ctx);
+        let path = update::handoff_path();
+        let written = serde_json::to_string(&handoff).map_err(std::io::Error::other).and_then(|json| std::fs::write(&path, json));
+        if let Err(e) = written {
+            log!("update: could not write handoff: {e}; giving up on this build");
+            self.updater = None;
+            return;
+        }
+        self.save_state(true);
+        // Stop the CLI processes so the new instance can resume the same conversations. The
+        // sessions stay in place (transcripts still drawn) until this window closes.
+        for tab in &mut self.tabs {
+            for p in &mut tab.panes {
+                if let Some(s) = p.session.as_mut() {
+                    s.kill();
+                }
+            }
+        }
+        match update::launch(&exe, &path) {
+            Ok(child) => {
+                log!("update: launched new build (pid {}), handing over", child.id());
+                self.handing_off = Some(HandingOff { child, started: std::time::Instant::now() });
+            }
+            Err(e) => {
+                log!("update: could not launch new build: {e}");
+                let _ = std::fs::remove_file(&path);
+                self.recover(handoff, ctx);
+            }
+        }
+        self.update_now = false;
+        self.update_clear_since = None;
+    }
+
+    /// The new instance failed: take the handoff back and carry on in this one.
+    fn take_back(&mut self, ctx: &egui::Context, why: &str) {
+        let Some(mut h) = self.handing_off.take() else { return };
+        let pid = h.child.id();
+        let Some(handoff) = update::reclaim(pid) else {
+            // Claimed after all; keep waiting for it.
+            self.handing_off = Some(h);
+            return;
+        };
+        log!("update: new build {why}; resuming here");
+        let _ = h.child.kill();
+        self.recover(handoff, ctx);
+    }
+
+    fn recover(&mut self, handoff: Handoff, ctx: &egui::Context) {
+        self.restore_handoff(handoff, ctx);
+        // Only a newer build than the one that just failed should trigger another attempt.
+        self.updater = update::Watcher::start(ctx);
+    }
+
+    /// Resume the panes that were live in the previous instance, as they were.
+    fn restore_handoff(&mut self, h: Handoff, ctx: &egui::Context) {
+        for th in &h.tabs {
+            let Some(ti) = self.tabs.iter().position(|t| t.cfg.id == th.id) else { continue };
+            self.active = ti;
+            for (pi, ph) in th.panes.iter().enumerate().take(self.tabs[ti].panes.len()) {
+                let pane = &mut self.tabs[ti].panes[pi];
+                pane.inp.text = ph.draft.clone();
+                pane.inp.color = ph.color.map(|[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a));
+                if ph.session_id.is_some() {
+                    pane.saved_id = ph.session_id.clone();
+                }
+                if !ph.live {
+                    continue;
+                }
+                self.apply(pi, PaneAction::Start { resume: ph.session_id.is_some() }, ctx);
+                let Some(s) = self.tabs[ti].panes[pi].session.as_mut() else { continue };
+                s.unseen = ph.unseen;
+                s.resume_marker = false;
+                s.bash_context = ph.bash_context.clone();
+                s.restore_settings(ph.model_choice.as_deref(), ph.permission_mode.as_deref());
+                if let Some((duration_ms, turns, at)) = ph.done {
+                    s.restore_tail.push(Entry::Done { duration_ms, turns, at: update::from_unix_ms(at) });
+                }
+            }
+            let tab = &mut self.tabs[ti];
+            tab.focused = th.focused.min(tab.panes.len() - 1);
+            tab.zoomed = th.zoomed;
+        }
+        self.active = h.active.min(self.tabs.len().saturating_sub(1));
+        self.focus_input = true;
     }
 
     fn save(&mut self) {
@@ -206,6 +460,10 @@ impl App {
     }
 
     fn save_state(&mut self, wait: bool) {
+        // Mid-handoff the sessions are stopped; the new instance owns the state file now.
+        if self.handed_off || self.handing_off.is_some() {
+            return;
+        }
         let tabs = self
             .tabs
             .iter()
@@ -244,7 +502,8 @@ impl App {
                     pane.saved_id = s.session_id.clone();
                     self.dirty = true;
                 }
-                if ti == self.active && pi == tab.focused {
+                // "Done" stays yellow until the pane is clicked or starts working again.
+                if s.status == Status::Busy {
                     s.unseen = false;
                 }
             }
@@ -424,7 +683,7 @@ impl App {
                     ui.painter().circle_filled(pos2(text_x + 3.0, rect.center().y), 3.5, ACCENT);
                     text_x += 12.0;
                 } else if tab.unseen() {
-                    ui.painter().circle_filled(pos2(text_x + 3.0, rect.center().y), 3.5, Color32::WHITE);
+                    ui.painter().circle_filled(pos2(text_x + 3.0, rect.center().y), 3.5, DONE);
                     text_x += 12.0;
                 }
                 let text_clip = Rect::from_min_max(rect.min, pos2(rect.right() - 10.0, rect.bottom()));
@@ -460,6 +719,9 @@ impl App {
             } else if drag.drag_started() {
                 ui.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
+            if self.updater.as_ref().is_some_and(|w| w.ready()) && self.handing_off.is_none() {
+                self.update_badge(ui, pos2(rest.right() - ctrl_w - 8.0, bar.center().y));
+            }
             let mut x = rest.right() - ctrl_w;
             let icons = [ChromeIcon::Minimise, if maximized { ChromeIcon::Restore } else { ChromeIcon::Maximise }, ChromeIcon::Close];
             for icon in icons {
@@ -485,6 +747,27 @@ impl App {
             self.active = i;
             self.focus_input = true;
             self.dirty = true;
+        }
+    }
+
+    /// "Update ready" note right-aligned at `right`, explaining what the restart waits for.
+    fn update_badge(&mut self, ui: &mut Ui, right: egui::Pos2) {
+        let blockers = self.update_blockers();
+        let label = if self.update_now && blockers.is_empty() { "⟳ Updating…" } else { "⟳ Update ready" };
+        let galley = ui.painter().layout_no_wrap(label.into(), FontId::proportional(12.5), DONE);
+        let rect = Rect::from_min_size(pos2(right.x - galley.size().x, right.y - galley.size().y / 2.0), galley.size()).expand(4.0);
+        let resp = ui.interact(rect, ui.scope_id().with("update-badge"), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, 4, Color32::from_white_alpha(12));
+        }
+        ui.painter().galley(rect.min + vec2(4.0, 4.0), galley, DONE);
+        let tip = if blockers.is_empty() {
+            "A new build is ready. Claude Grid restarts into it when you pause; sessions resume where they were.\nClick to restart now.".to_string()
+        } else {
+            format!("A new build is ready. Waiting for:\n• {}\n\nNothing is interrupted: it installs once these finish.", blockers.join("\n• "))
+        };
+        if resp.on_hover_text(tip).clicked() {
+            self.update_now = true;
         }
     }
 
@@ -688,6 +971,11 @@ impl App {
         let released_at = ui.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
         let mut actions = Vec::new();
         for &(i, rect) in &rects {
+            if clicked_at.is_some_and(|p| rect.contains(p)) {
+                if let Some(s) = self.tabs[self.active].panes[i].session.as_mut() {
+                    s.unseen = false;
+                }
+            }
             if clicked_at.is_some_and(|p| rect.contains(p)) && i != self.tabs[self.active].focused {
                 actions.push((i, PaneAction::Focus));
             }
@@ -812,7 +1100,9 @@ impl App {
         let tab_cwd = tab.cfg.cwd.clone();
         let pane = &mut tab.panes[i];
         let tint = pane.inp.color.filter(|_| pane.session.is_some());
+        let done = pane.session.as_ref().is_some_and(|s| s.unseen && s.status != Status::Busy && s.pending.is_empty());
         let stroke = match (focused, tint) {
+            _ if done => Stroke::new(2.0, DONE),
             (true, Some(c)) => Stroke::new(2.0, c),
             (true, None) => Stroke::new(1.5, FOCUS),
             (false, Some(c)) => Stroke::new(1.0, c.gamma_multiply(0.5)),
@@ -824,7 +1114,7 @@ impl App {
             if !s.pending.is_empty() && !focused {
                 Some(ACCENT)
             } else if s.unseen {
-                Some(Color32::WHITE)
+                Some(DONE)
             } else {
                 None
             }
@@ -1309,6 +1599,22 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.transcript_rects.clear();
+        if let Some(h) = self.restore.take() {
+            self.restore_handoff(h, &ctx);
+            if std::mem::take(&mut self.start_minimized) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
+        if let Some((path, frames)) = self.claimed.as_mut() {
+            // A few frames in, the new window is on screen: let the old instance close.
+            *frames += 1;
+            if *frames >= 3 {
+                update::finish(path);
+                self.claimed = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
         if let Some(prompt) = self.autostart.take_if(|_| !self.tabs.is_empty()) {
             self.apply(0, PaneAction::Start { resume: false }, &ctx);
             let tab = &mut self.tabs[self.active];
@@ -1319,6 +1625,7 @@ impl eframe::App for App {
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         let window_focused = ctx.input(|i| i.viewport().focused != Some(false));
         self.poll_sessions(&ctx, minimized, window_focused);
+        self.drive_update(&ctx);
         if minimized {
             if self.dirty {
                 self.save();
@@ -1351,6 +1658,12 @@ impl eframe::App for App {
         view::file_viewer_ui(&ctx, &mut self.file_view);
         self.settings_window(&ctx);
         ui.painter().rect_stroke(ctx.content_rect(), 0, Stroke::new(1.0, Color32::from_gray(0x33)), egui::StrokeKind::Inside);
+        if self.handing_off.is_some() || self.handed_off {
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("updating")));
+            let r = ctx.content_rect();
+            painter.rect_filled(r, 0, Color32::from_black_alpha(140));
+            painter.text(r.center(), Align2::CENTER_CENTER, "Updating Claude Grid…", FontId::proportional(18.0), Color32::WHITE);
+        }
 
         if self.dirty {
             self.save();
@@ -1358,6 +1671,13 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !raw.events.is_empty() {
+            self.last_input = std::time::Instant::now();
+        }
+        if self.handing_off.is_some() || self.handed_off {
+            // Mid-handoff nothing typed here would reach the new window.
+            raw.events.clear();
+        }
         press_beside_line_selects_from_its_end(ctx, &self.transcript_rects, raw);
         instant_wheel(raw);
     }

@@ -8,30 +8,36 @@ mod feed;
 mod footer;
 mod media;
 mod session;
+mod update;
 mod view;
 
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
+    update::remember_launch_exe();
     log::install_panic_hook();
     log!("start: v{} exe {} elevated {}", env!("CARGO_PKG_VERSION"), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(), is_elevated());
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Claude Grid")
-            .with_inner_size([1600.0, 1000.0])
-            .with_min_inner_size([800.0, 500.0])
-            .with_drag_and_drop(true)
-            .with_decorations(false)
-            .with_resizable(true),
-        ..Default::default()
-    };
+    // Started by a previous instance handing over to this (newer) build: take its place.
+    let handoff = update::claim_from_args();
+    update::clean_old_exe();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Claude Grid")
+        .with_inner_size([1600.0, 1000.0])
+        .with_min_inner_size([800.0, 500.0])
+        .with_drag_and_drop(true)
+        .with_decorations(false)
+        .with_resizable(true);
+    if let Some(w) = handoff.as_ref().and_then(|(h, _)| h.window.as_ref()) {
+        viewport = viewport.with_position(w.pos).with_inner_size(w.size).with_maximized(w.maximized).with_active(w.focused && !w.minimized);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     let result = eframe::run_native(
         "Claude Grid",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             setup_style(&cc.egui_ctx);
-            Ok(Box::new(app::App::new()))
+            Ok(Box::new(app::App::new(&cc.egui_ctx, handoff)))
         }),
     );
     match &result {

@@ -91,3 +91,10 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }, m, d)
 }
+
+/// Local wall-clock time of `t` as `HH:MM`.
+pub fn clock(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 + local_offset_secs();
+    let rem = secs.rem_euclid(86_400);
+    format!("{:02}:{:02}", rem / 3600, rem % 3600 / 60)
+}
