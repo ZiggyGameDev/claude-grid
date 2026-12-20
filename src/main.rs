@@ -9,6 +9,7 @@ mod footer;
 mod media;
 mod session;
 mod update;
+mod video;
 mod view;
 
 use std::sync::Arc;

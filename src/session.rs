@@ -238,6 +238,12 @@ pub struct Session {
     pub loading_history: bool,
     user_marks: Vec<(usize, String)>,
     queued: std::collections::HashSet<String>,
+    /// When each queued prompt was picked up by Claude, for a brief "seen" flash.
+    picked_up: HashMap<String, Instant>,
+    /// Whether this CLI reports `command_lifecycle`; without it a prompt can't be tracked once queued.
+    lifecycle_seen: bool,
+    /// Set from the transcript's right-click menu: interrupt so the queued prompts run now.
+    pub send_now: std::cell::Cell<bool>,
     discard_turn: bool,
     interrupted: bool,
     pending_rewind: Option<(String, bool)>,
@@ -304,6 +310,9 @@ impl Session {
             loading_history: false,
             user_marks: Vec::new(),
             queued: std::collections::HashSet::new(),
+            picked_up: HashMap::new(),
+            lifecycle_seen: false,
+            send_now: std::cell::Cell::new(false),
             discard_turn: false,
             interrupted: false,
             pending_rewind: None,
@@ -598,16 +607,21 @@ impl Session {
             }
             Some("command_lifecycle") => {
                 let id = v.get("command_uuid").and_then(Value::as_str).unwrap_or_default().to_string();
+                self.lifecycle_seen = true;
                 match v.get("state").and_then(Value::as_str) {
                     Some("queued") => {
                         self.queued.insert(id);
                     }
                     Some("started") => {
-                        self.queued.remove(&id);
+                        if self.queued.remove(&id) {
+                            self.picked_up.insert(id, Instant::now());
+                        }
                         self.mark_remote_turn();
                     }
                     _ => {
-                        self.queued.remove(&id);
+                        if self.queued.remove(&id) {
+                            self.picked_up.insert(id, Instant::now());
+                        }
                     }
                 }
             }
@@ -635,6 +649,10 @@ impl Session {
             }
             Some("user") => self.on_user(&v, false),
             Some("result") => {
+                if !self.lifecycle_seen {
+                    // No lifecycle reports to clear them, so don't leave prompts marked queued forever.
+                    self.queued.clear();
+                }
                 self.retry = None;
                 self.live_text.clear();
                 self.status = Status::Idle;
@@ -809,6 +827,14 @@ impl Session {
                             if name == "SendUserFile" && !result.is_error {
                                 result.images.extend(sent_file_images(input, &self.cwd));
                             }
+                            // An image Read from disk: remember where, so copy-file / open-location work.
+                            if name == "Read" && result.images.len() == 1 {
+                                if let Some(p) = input.get("file_path").and_then(Value::as_str) {
+                                    let path = PathBuf::from(p);
+                                    let path = if path.is_absolute() { path } else { self.cwd.join(path) };
+                                    result.images[0].path.get_or_insert(path);
+                                }
+                            }
                             *slot = Some(result);
                             if let Some(t) = self.tool_started.get(id) {
                                 self.tool_took.insert(id.to_string(), t.elapsed());
@@ -873,9 +899,14 @@ impl Session {
             self.entries.push(Entry::Error("Claude is not running".into()));
             return;
         }
+        let busy = self.status == Status::Busy;
+        if busy {
+            // Mark it queued right away rather than waiting for the CLI to say so.
+            self.queued.insert(uuid.clone());
+        }
         self.user_marks.push((self.entries.len(), uuid));
         self.entries.push(Entry::User { text, images: images.into_iter().map(|(i, _)| i).collect() });
-        if self.status == Status::Busy {
+        if busy {
             return;
         }
         self.status = Status::Busy;
@@ -889,6 +920,15 @@ impl Session {
 
     pub fn is_queued_entry(&self, index: usize) -> bool {
         !self.queued.is_empty() && self.user_marks.iter().any(|(k, id)| *k == index && self.queued.contains(id))
+    }
+
+    /// How long ago Claude picked up this (previously queued) prompt, if it was queued at all.
+    pub fn picked_up_entry(&self, index: usize) -> Option<std::time::Duration> {
+        if self.picked_up.is_empty() {
+            return None;
+        }
+        let (_, id) = self.user_marks.iter().find(|(k, _)| *k == index)?;
+        Some(self.picked_up.get(id)?.elapsed())
     }
 
     pub fn rewinding(&self) -> bool {

@@ -20,11 +20,13 @@ pub struct Lightbox {
     gathered: bool,
     /// Scroll the carousel to the current item on the next frame.
     scroll: bool,
+    /// Plays the current item when it's a video.
+    player: Option<crate::video::VideoPlayer>,
 }
 
 impl Lightbox {
     fn new(img: Img) -> Self {
-        Self { items: vec![img], index: 0, gathered: false, scroll: true }
+        Self { items: vec![img], index: 0, gathered: false, scroll: true, player: None }
     }
 
     /// Fills in every openable item from the session, keeping the opened one selected.
@@ -363,6 +365,8 @@ pub fn transcript(
                 }
                 let rect = if row.group {
                     ui.scope(|ui| group_ui(ui, row.start, members, md, lightbox, session)).response.rect
+                } else if let Entry::User { text, images } = &members[0] {
+                    ui.push_id(row.start, |ui| user_ui(ui, text, images, lightbox, session, Some(row.start))).response.rect
                 } else {
                     ui.push_id(row.start, |ui| entry_ui(ui, &members[0], md, lightbox, verbose, session)).response.rect
                 };
@@ -370,15 +374,6 @@ pub fn transcript(
                 rect
             }
         };
-        if matches!(members[0], Entry::User { .. }) && session.is_queued_entry(row.start) {
-            ui.painter().text(
-                rect.right_top() + egui::vec2(-8.0, 6.0),
-                egui::Align2::RIGHT_TOP,
-                "queued · esc sends it now",
-                egui::FontId::monospace(11.0),
-                ACCENT,
-            );
-        }
         if matches!(members[0], Entry::User { .. }) && rect.top() < viewport_top {
             prompt_above = Some((row.start, rect.bottom()));
         }
@@ -435,27 +430,65 @@ pub fn sticky_prompt(ui: &mut Ui, area: egui::Rect, session: &Session, entry: us
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Jump to this prompt").clicked()
 }
 
+const PICKED_UP_FLASH_SECS: f32 = 4.0;
+
+/// A prompt bubble. One Claude hasn't read yet (queued behind the running turn) is drawn dimmed
+/// with a dashed-looking accent outline and a badge, and right-clicking it offers to send it now;
+/// once Claude picks it up the badge briefly turns into a green "picked up".
+fn user_ui(ui: &mut Ui, text: &str, images: &[Img], lightbox: &mut Option<Lightbox>, session: &Session, index: Option<usize>) {
+    let queued = index.is_some_and(|i| session.is_queued_entry(i));
+    let picked = index.and_then(|i| session.picked_up_entry(i)).map(|d| d.as_secs_f32()).filter(|s| *s < PICKED_UP_FLASH_SECS);
+    let text_color = if queued { Color32::from_gray(0x9a) } else { Color32::from_gray(0xe8) };
+    let out = Frame::new()
+        .fill(if queued { Color32::from_gray(0x22) } else { USER_BG })
+        .stroke(if queued { egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.8)) } else { egui::Stroke::NONE })
+        .inner_margin(Margin::symmetric(8, 6))
+        .corner_radius(CornerRadius::same(4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Registered before the content so thumbnails and text keep their own clicks.
+            let bg = queued.then(|| ui.interact(ui.max_rect().expand(6.0), ui.scope_id().with("queued_bg"), Sense::click()));
+            glyph_row(ui, if queued { "⏳" } else { "❯" }, |ui| {
+                if !images.is_empty() {
+                    thumbs(ui, images, lightbox);
+                }
+                if !text.is_empty() {
+                    let adj = cell_adjust(ui);
+                    ui.add(egui::Label::new(RichText::new(text).color(text_color).extra_letter_spacing(adj).line_height(Some(19.0))).wrap());
+                }
+            });
+            bg
+        });
+    let rect = out.response.rect;
+    let badge = |label: &str, color: Color32| {
+        let font = egui::FontId::monospace(11.0);
+        let galley = ui.painter().layout_no_wrap(label.to_string(), font, Color32::BLACK);
+        let size = galley.size() + egui::vec2(10.0, 4.0);
+        let r = egui::Rect::from_min_size(egui::pos2(rect.right() - size.x - 6.0, rect.top() - size.y / 2.0), size);
+        ui.painter().rect_filled(r, 3, color);
+        ui.painter().galley(r.min + egui::vec2(5.0, 2.0), galley, Color32::BLACK);
+    };
+    if queued {
+        badge("QUEUED · not seen yet", ACCENT);
+        let menu = |ui: &mut Ui| {
+            if ui.button("⚡ Send now (interrupts Claude)").clicked() {
+                session.send_now.set(true);
+                ui.close();
+            }
+        };
+        if let Some(bg) = out.inner {
+            bg.on_hover_text("Claude hasn't read this yet; it runs after the current step.\nRight-click (or esc) to send it now.").context_menu(menu);
+        }
+    } else if let Some(age) = picked {
+        badge("✓ picked up", GREEN.gamma_multiply(1.0 - (age / PICKED_UP_FLASH_SECS).powi(3)));
+        ui.ctx().request_repaint();
+    }
+}
+
 fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut Option<Lightbox>, verbose: bool, session: &Session) {
     let cwd = session.cwd.as_path();
     match entry {
-        Entry::User { text, images } => {
-            Frame::new()
-                .fill(USER_BG)
-                .inner_margin(Margin::symmetric(8, 6))
-                .corner_radius(CornerRadius::same(4))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    glyph_row(ui, "❯", |ui| {
-                        if !images.is_empty() {
-                            thumbs(ui, images, lightbox);
-                        }
-                        if !text.is_empty() {
-                            let adj = cell_adjust(ui);
-                            ui.add(egui::Label::new(RichText::new(text).color(Color32::from_gray(0xe8)).extra_letter_spacing(adj).line_height(Some(19.0))).wrap());
-                        }
-                    });
-                });
-        }
+        Entry::User { text, images } => user_ui(ui, text, images, lightbox, session, None),
         Entry::Text { text, files } => {
             bullet_row(ui, Color32::WHITE, |ui| {
                 for (k, seg) in split_tables(text).into_iter().enumerate() {
@@ -1122,7 +1155,7 @@ pub fn play_badge(ui: &Ui, resp: &egui::Response, img: &Img) {
     ));
 }
 
-/// Click handling shared by every thumbnail: videos open in the system player, images zoom.
+/// Click handling shared by every thumbnail: opens the lightbox, which plays videos in place.
 fn activate(ui: &Ui, r: egui::Response, img: &Img, lightbox: &mut Option<Lightbox>) {
     play_badge(ui, &r, img);
     let r = match &img.video {
@@ -1130,10 +1163,7 @@ fn activate(ui: &Ui, r: egui::Response, img: &Img, lightbox: &mut Option<Lightbo
         None => r.on_hover_cursor(egui::CursorIcon::ZoomIn),
     };
     if r.clicked() {
-        match &img.video {
-            Some(path) => open_video(path),
-            None => *lightbox = Some(Lightbox::new(img.clone())),
-        }
+        *lightbox = Some(Lightbox::new(img.clone()));
     }
 }
 
@@ -1145,18 +1175,43 @@ pub fn image_menu(resp: &egui::Response, img: &Img) {
             copy_image(img);
             ui.close();
         }
-        if let Some(path) = &img.path {
-            let label = if img.video.is_some() { "Copy video" } else { "Copy file" };
-            if ui.button(label).clicked() {
-                copy_file(path);
-                ui.close();
+        match &img.path {
+            Some(path) => {
+                let label = if img.video.is_some() { "Copy video" } else { "Copy file" };
+                if ui.button(label).on_hover_text("Paste into chats, Explorer, etc.").clicked() {
+                    copy_file(path);
+                    ui.close();
+                }
+                if ui.button("Open file location").clicked() {
+                    reveal_in_explorer(path);
+                    ui.close();
+                }
             }
-            if ui.button("Open file location").clicked() {
-                reveal_in_explorer(path);
+            None => {
+                if ui.button("Copy as file").on_hover_text("Saves a temporary copy and puts that file on the clipboard").clicked() {
+                    copy_bytes_as_file(img);
+                    ui.close();
+                }
+            }
+        }
+        if let Some(path) = &img.video {
+            if ui.button("Open in external player").clicked() {
+                open_video(path);
                 ui.close();
             }
         }
     });
+}
+
+/// For images that only exist in memory: writes them to a temp file and copies that file.
+fn copy_bytes_as_file(img: &Img) {
+    let ext = img.uri.rsplit('.').next().unwrap_or("png");
+    let dir = std::env::temp_dir().join("claude-grid-clipboard");
+    let name = img.uri.trim_start_matches("bytes://").split('-').next().unwrap_or("image").to_string();
+    let path = dir.join(format!("image-{name}.{ext}"));
+    if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, &img.bytes[..]).is_ok() {
+        copy_file(&path);
+    }
 }
 
 /// Puts the file on the clipboard as a file drop, like Ctrl+C in Explorer.
@@ -1214,6 +1269,19 @@ pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<Lightbox>) {
         (prev, next)
     });
     lb.go(next as isize - prev as isize);
+    match lb.items[lb.index].video.clone() {
+        Some(path) => {
+            if lb.player.as_ref().map(|p| &p.path) != Some(&path) {
+                lb.player = crate::video::VideoPlayer::open(ctx, &path);
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+                if let Some(p) = &lb.player {
+                    p.toggle();
+                }
+            }
+        }
+        None => lb.player = None,
+    }
     let has_strip = lb.items.len() > 1;
     let strip_w = if has_strip { LIGHTBOX_STRIP_W + 12.0 } else { 0.0 };
     let area = ctx.content_rect().size() * 0.9 - Vec2::splat(40.0);
@@ -1222,17 +1290,23 @@ pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<Lightbox>) {
         let mut close = false;
         ui.horizontal_top(|ui| {
             let cur = lb.items[lb.index].clone();
-            let image = egui::Image::from_bytes(cur.uri.clone(), cur.bytes.clone()).fit_to_original_size(1.0).max_size(main).sense(Sense::click());
-            let (rect, _) = ui.allocate_exact_size(if has_strip { main } else { image_size(ui, &image, main) }, Sense::hover());
-            let r = ui.put(rect, image);
-            image_menu(&r, &cur);
-            play_badge(ui, &r, &cur);
-            if r.clicked() {
-                match &cur.video {
-                    Some(path) => open_video(path),
-                    None => close = true,
+            let rect = match (&cur.video, lb.player.as_mut()) {
+                (Some(path), Some(player)) => ui.vertical(|ui| video_view(ui, player, &cur, path, main, has_strip)).inner,
+                _ => {
+                    let image = egui::Image::from_bytes(cur.uri.clone(), cur.bytes.clone()).fit_to_original_size(1.0).max_size(main).sense(Sense::click());
+                    let (rect, _) = ui.allocate_exact_size(if has_strip { main } else { image_size(ui, &image, main) }, Sense::hover());
+                    let r = ui.put(rect, image);
+                    image_menu(&r, &cur);
+                    play_badge(ui, &r, &cur);
+                    if r.clicked() {
+                        match &cur.video {
+                            Some(path) => open_video(path),
+                            None => close = true,
+                        }
+                    }
+                    rect
                 }
-            }
+            };
             if has_strip {
                 let w = 22.0;
                 if lb.index > 0 && nav_arrow(ui, rect, true, w).clicked() {
@@ -1260,6 +1334,68 @@ pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<Lightbox>) {
 }
 
 const LIGHTBOX_STRIP_W: f32 = 140.0;
+const VIDEO_BAR_H: f32 = 34.0;
+
+/// The playing video plus its control bar; returns the video's rect (for the nav arrows).
+fn video_view(ui: &mut Ui, player: &mut crate::video::VideoPlayer, img: &Img, path: &Path, max: Vec2, fill: bool) -> egui::Rect {
+    let area = Vec2::new(max.x, (max.y - VIDEO_BAR_H).max(60.0));
+    let poster = egui::Image::from_bytes(img.uri.clone(), img.bytes.clone());
+    let native = player.size().or_else(|| poster.load_and_calc_size(ui, Vec2::splat(f32::INFINITY)));
+    let fitted = native.map(|s| s * (area.x / s.x).min(area.y / s.y).min(2.0)).unwrap_or(area);
+    let (outer, resp) = ui.allocate_exact_size(if fill { area } else { fitted }, Sense::click());
+    let rect = egui::Rect::from_center_size(outer.center(), fitted.min(outer.size()));
+    ui.painter().rect_filled(outer, 4, Color32::BLACK);
+    let failed = player.failed();
+    match player.frame(ui.ctx()) {
+        Some(tex) if !failed => {
+            ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        _ => poster.paint_at(ui, rect),
+    }
+    if failed {
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Can't play this video in-app. Click to open it in your video player.",
+            egui::FontId::proportional(15.0),
+            Color32::WHITE,
+        );
+    } else if player.paused() {
+        let fake = egui::Response { rect, ..resp.clone() };
+        play_badge(ui, &fake, img);
+    }
+    image_menu(&resp, img);
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if failed { open_video(path) } else { player.toggle() }
+    }
+
+    ui.horizontal(|ui| {
+        ui.set_width(outer.width());
+        ui.set_height(VIDEO_BAR_H - 6.0);
+        let playing = !player.paused();
+        if ui.button(if playing { "⏸" } else { "▶" }).on_hover_text(if playing { "Pause (space)" } else { "Play (space)" }).clicked() {
+            player.toggle();
+        }
+        let (t, dur) = (player.time(), player.duration());
+        ui.label(RichText::new(format!("{} / {}", crate::video::clock(t), crate::video::clock(dur))).monospace().color(DIM));
+        let muted = player.muted();
+        let right = 70.0;
+        if dur.is_finite() && dur > 0.0 {
+            ui.spacing_mut().slider_width = (ui.available_width() - right).max(40.0);
+            let mut pos = t;
+            if ui.add(egui::Slider::new(&mut pos, 0.0..=dur).show_value(false)).changed() {
+                player.seek(pos);
+            }
+        }
+        if ui.button(if muted { "🔇" } else { "🔊" }).on_hover_text(if muted { "Unmute" } else { "Mute" }).clicked() {
+            player.set_muted(!muted);
+        }
+        if ui.button("↗").on_hover_text("Open in external player").clicked() {
+            open_video(path);
+        }
+    });
+    rect
+}
 
 /// The size an image will draw at within `max`, falling back to `max` while it loads.
 fn image_size(ui: &Ui, image: &egui::Image, max: Vec2) -> Vec2 {

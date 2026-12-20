@@ -39,6 +39,7 @@ pub struct InputState {
     pub model_picker: bool,
     pub rewind_picker: bool,
     pub rewind_sel: usize,
+    pub rewind_confirm: bool,
     pub tasks_panel: bool,
     pub task_sel: Option<String>,
     pub task_polled: Option<std::time::Instant>,
@@ -233,6 +234,10 @@ fn move_cursor_to_end(ui: &Ui, input_id: egui::Id, text: &str) {
 pub fn footer(ui: &mut Ui, f: FooterCtx) -> Option<FooterAction> {
     let FooterCtx { inp, attachments, session, md, focused, focus_request, input_id } = f;
     let action = body(ui, inp, attachments, session, md, focused, focus_request, input_id);
+    if session.send_now.take() {
+        // Interrupting ends the turn; the CLI then runs the queued prompts straight away.
+        session.interrupt();
+    }
     if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         // Overlays close first, so esc on a /btw card (usually asked while Claude works) doesn't interrupt.
         if inp.help || inp.model_picker || inp.tasks_panel {
@@ -245,12 +250,41 @@ pub fn footer(ui: &mut Ui, f: FooterCtx) -> Option<FooterAction> {
             session.interrupt();
         } else if !inp.text.is_empty() {
             inp.text.clear();
-        } else {
-            rewind_into_box(ui, inp, session, input_id);
+        } else if !session.rewinding() && !session.prompts().is_empty() {
+            inp.rewind_confirm = true;
         }
     }
     status_line(ui, session, inp);
     action
+}
+
+fn rewind_confirm(ui: &mut Ui, inp: &mut InputState, session: &mut Session, input_id: egui::Id, focused: bool) {
+    let last = session.prompts().pop();
+    let Some(last) = last.filter(|_| !session.rewinding()) else {
+        inp.rewind_confirm = false;
+        return;
+    };
+    let (mut yes, mut no) = if focused { ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Escape))) } else { (false, false) };
+    Frame::new()
+        .fill(Color32::from_gray(0x18))
+        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xe5, 0xc0, 0x7b)))
+        .inner_margin(Margin::same(8))
+        .corner_radius(4)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Rewind to before the last prompt?").strong());
+            ui.add(egui::Label::new(RichText::new(format!("❯ {}", last.text)).monospace().color(Color32::from_gray(0xc8))).truncate());
+            ui.horizontal(|ui| {
+                yes |= ui.button("Rewind (enter)").clicked();
+                no |= ui.button("Cancel (esc)").clicked();
+            });
+        });
+    if yes {
+        inp.rewind_confirm = false;
+        rewind_into_box(ui, inp, session, input_id);
+    } else if no {
+        inp.rewind_confirm = false;
+    }
 }
 
 fn rewind_picker(ui: &mut Ui, inp: &mut InputState, session: &mut Session, input_id: egui::Id) {
@@ -451,6 +485,10 @@ fn body(
     }
     if inp.rewind_picker {
         rewind_picker(ui, inp, session, input_id);
+        return None;
+    }
+    if inp.rewind_confirm {
+        rewind_confirm(ui, inp, session, input_id, focused);
         return None;
     }
     if inp.tasks_panel {
@@ -805,7 +843,7 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
                 if queued > 0 {
                     ui.label(RichText::new(format!("({} · ↓ {tokens} tokens)", crate::view::fmt_secs(secs))).small().color(DIM));
                     let s = if queued == 1 { "" } else { "s" };
-                    ui.label(RichText::new(format!("{queued} message{s} queued · esc sends now")).small().color(ACCENT));
+                    ui.label(RichText::new(format!("⏳ {queued} message{s} not seen yet · esc or right-click it to send now")).small().color(ACCENT));
                 } else {
                     ui.label(RichText::new(format!("({} · ↓ {tokens} tokens · esc to interrupt)", crate::view::fmt_secs(secs))).small().color(DIM));
                 }
@@ -859,7 +897,7 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
 fn help_panel(ui: &mut Ui) {
     let rows = [
         ("Enter / Shift+Enter, Ctrl+J", "send / newline"),
-        ("Esc", "stop Claude; close panels and side answers; clear the box; rewind the last prompt into it"),
+        ("Esc", "stop Claude; close panels and side answers; clear the box; rewind the last prompt into it (asks first)"),
         ("/rewind", "pick any earlier prompt; ctrl+enter also restores files"),
         ("/btw <question>", "side question that doesn't interrupt Claude"),
         ("/tasks", "background tasks with live output"),
