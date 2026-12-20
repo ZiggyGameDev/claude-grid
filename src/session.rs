@@ -16,6 +16,10 @@ const HIDDEN_REPAINT: Duration = Duration::from_secs(1);
 pub struct Img {
     pub uri: String,
     pub bytes: egui::load::Bytes,
+    /// Set when this is a video's poster frame; clicking plays the file instead of zooming.
+    pub video: Option<PathBuf>,
+    /// The file on disk this came from, when there is one (enables copy-file / open-location).
+    pub path: Option<PathBuf>,
 }
 
 impl Img {
@@ -23,7 +27,20 @@ impl Img {
         Self {
             uri: format!("bytes://{}.{}", uuid::Uuid::new_v4(), ext),
             bytes: egui::load::Bytes::from(bytes),
+            video: None,
+            path: None,
         }
+    }
+
+    /// Loads an image file, or a poster frame for a video file.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        if is_video(path) {
+            let png = crate::media::video_thumbnail(path).unwrap_or_else(crate::media::placeholder);
+            return Some(Self { video: Some(path.to_path_buf()), path: Some(path.to_path_buf()), ..Self::from_bytes(png, "png") });
+        }
+        let media = media_for_path(path)?;
+        let bytes = std::fs::read(path).ok().filter(|b| b.len() < 30_000_000)?;
+        Some(Self { path: Some(path.to_path_buf()), ..Self::from_bytes(bytes, ext_for_media(media)) })
     }
 
     pub fn from_base64(data: &str, media_type: &str) -> Option<Self> {
@@ -41,6 +58,12 @@ pub fn ext_for_media(media_type: &str) -> &'static str {
     }
 }
 
+const VIDEO_EXTS: [&str; 8] = ["mp4", "m4v", "mov", "webm", "mkv", "avi", "wmv", "mpg"];
+
+pub fn is_video(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
 pub fn media_for_path(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
@@ -56,6 +79,37 @@ pub struct ToolResult {
     pub text: String,
     pub images: Vec<Img>,
     pub is_error: bool,
+    /// The CLI's structured `tool_use_result` (diff hunks, line and file counts), with bulky
+    /// copies of file contents removed. `Null` when the CLI sent none.
+    pub meta: Value,
+}
+
+/// Appended to Claude Code's system prompt. Any `--append-system-prompt` also switches headless
+/// mode's identity line from "a Claude agent built on the Agent SDK" back to "Claude Code".
+const GRID_PROMPT: &str = "You are running inside Claude Grid, a desktop app that shows several Claude Code sessions side by side. \
+It renders Read, Edit and Write tool calls as file summaries and diffs, so prefer those tools over cat, sed or heredocs for reading \
+and editing files, even when permissions are bypassed. If you need the user to run a shell command themselves (e.g., an interactive \
+login like `gcloud auth login`), suggest they type `! <command>` in the prompt; the `!` prefix runs the command in this session so its \
+output lands directly in the conversation.";
+
+/// Drops the copies of whole files the CLI includes in some results; nothing renders them.
+fn slim_meta(mut meta: Value) -> Value {
+    if let Some(obj) = meta.as_object_mut() {
+        // The result text and the call's input already hold these.
+        for k in ["originalFile", "oldString", "newString", "stdout", "stderr", "filenames"] {
+            obj.remove(k);
+        }
+        if let Some(file) = obj.get_mut("file").and_then(Value::as_object_mut) {
+            file.remove("content");
+            file.remove("base64");
+        }
+        if obj.get("type").and_then(Value::as_str) != Some("create") {
+            obj.remove("content");
+        } else if let Some(Value::String(c)) = obj.get_mut("content") {
+            *c = cap_result_text(std::mem::take(c));
+        }
+    }
+    meta
 }
 
 pub enum Entry {
@@ -66,7 +120,7 @@ pub enum Entry {
     Bash { command: String, output: String },
     Info(String),
     Error(String),
-    Done { duration_ms: u64, cost: f64, turns: u64 },
+    Done { duration_ms: u64, turns: u64 },
 }
 
 pub struct SubStep {
@@ -158,6 +212,12 @@ pub struct Session {
     pub pending: VecDeque<PermissionRequest>,
     pub out_tokens: usize,
     pub bash_context: Vec<String>,
+    /// "API error · retrying in 5s (attempt 2/10)" while the CLI retries a failed request.
+    pub retry: Option<String>,
+    /// Recent stderr lines, shown only if the CLI exits; while it runs they are just logged.
+    stderr_tail: VecDeque<String>,
+    /// The last usage-limit status reported, so each warning shows once.
+    rate_status: Option<String>,
     tx: Sender<Incoming>,
     ctx: egui::Context,
     tool_index: HashMap<String, usize>,
@@ -179,6 +239,7 @@ pub struct Session {
     user_marks: Vec<(usize, String)>,
     queued: std::collections::HashSet<String>,
     discard_turn: bool,
+    interrupted: bool,
     pending_rewind: Option<(String, bool)>,
     visible: Arc<AtomicBool>,
 }
@@ -214,6 +275,9 @@ impl Session {
             pending: VecDeque::new(),
             out_tokens: 0,
             bash_context: Vec::new(),
+            retry: None,
+            stderr_tail: VecDeque::new(),
+            rate_status: None,
             tx: tx.clone(),
             ctx: ctx.clone(),
             tool_index: HashMap::new(),
@@ -235,6 +299,7 @@ impl Session {
             user_marks: Vec::new(),
             queued: std::collections::HashSet::new(),
             discard_turn: false,
+            interrupted: false,
             pending_rewind: None,
             visible: Arc::new(AtomicBool::new(true)),
         };
@@ -257,7 +322,14 @@ impl Session {
             "stdio",
             "--prompt-suggestions",
         ]);
+        // Headless (-p) sessions leave Claude in Chrome off unless asked for, unlike the TUI.
+        if !extra_args.iter().any(|a| a == "--chrome" || a == "--no-chrome") {
+            cmd.arg("--chrome");
+        }
         cmd.args(extra_args);
+        if !extra_args.iter().any(|a| a == "--append-system-prompt" || a == "--system-prompt") {
+            cmd.args(["--append-system-prompt", GRID_PROMPT]);
+        }
         if let Some(id) = resume {
             cmd.args(["--resume", id]);
         }
@@ -276,12 +348,14 @@ impl Session {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                log!("session: could not start claude in {cwd:?}: {e}");
                 session.entries.push(Entry::Error(format!("Could not start `claude`: {e}")));
                 session.status = Status::Exited;
                 return session;
             }
         };
 
+        log!("session: started claude pid {} in {cwd:?} resume={resume:?}", child.id());
         #[cfg(windows)]
         close_with_app(&child);
         let stdout = child.stdout.take().expect("stdout piped");
@@ -326,8 +400,14 @@ impl Session {
             match msg {
                 Incoming::Line(line) => self.on_line(&line),
                 Incoming::Stderr(line) => {
-                    if !line.trim().is_empty() {
-                        self.entries.push(Entry::Error(line));
+                    // Like the terminal UI, keep CLI diagnostics out of the transcript; they only
+                    // matter if the CLI dies, when the tail is shown with the exit code.
+                    if !line.trim().is_empty() && !line.trim_start().starts_with("[bridge]") {
+                        log!("session stderr: {line}");
+                        if self.stderr_tail.len() == 20 {
+                            self.stderr_tail.pop_front();
+                        }
+                        self.stderr_tail.push_back(line);
                     }
                 }
                 Incoming::Bash(command, output) => {
@@ -343,8 +423,14 @@ impl Session {
         if self.status != Status::Exited {
             if let Some(child) = self.child.as_mut() {
                 if let Ok(Some(code)) = child.try_wait() {
+                    log!("session: claude pid {} exited ({code})", child.id());
                     self.status = Status::Exited;
                     self.busy_since = None;
+                    self.retry = None;
+                    if !code.success() && !self.stderr_tail.is_empty() {
+                        let tail: Vec<String> = self.stderr_tail.drain(..).collect();
+                        self.entries.push(Entry::Error(tail.join("\n")));
+                    }
                     self.entries.push(Entry::Info(format!("Claude exited ({code})")));
                     changed = true;
                 }
@@ -450,11 +536,39 @@ impl Session {
                     Some("hook_response") => {
                         let id = v.get("hook_id").and_then(Value::as_str).unwrap_or_default();
                         self.hooks.retain(|(h, _)| h != id);
+                        self.on_hook_response(&v);
+                    }
+                    Some("api_retry") => {
+                        let attempt = v.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+                        let max = v.get("max_retries").and_then(Value::as_u64).unwrap_or(0);
+                        let secs = v.get("retry_delay_ms").and_then(Value::as_u64).unwrap_or(0).div_ceil(1000);
+                        let status = v.get("error_status").and_then(Value::as_u64).map(|s| format!(" {s}")).unwrap_or_default();
+                        self.retry = Some(format!("API error{status} · retrying in {secs}s (attempt {attempt}/{max})"));
+                    }
+                    Some("task_notification") => {
+                        let id = v.get("task_id").and_then(Value::as_str).unwrap_or_default();
+                        let summary = v.get("summary").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string)
+                            .or_else(|| self.background.iter().find(|t| t.id == id).map(|t| t.desc.clone()))
+                            .unwrap_or_else(|| "Background task".into());
+                        let status = v.get("status").and_then(Value::as_str).unwrap_or("finished");
+                        let line = format!("{summary} · {status}");
+                        self.entries.push(if status == "failed" { Entry::Error(line) } else { Entry::Info(line) });
+                    }
+                    Some("local_command_output") => {
+                        if let Some(t) = system_text(&v) {
+                            self.entries.push(Entry::Text { text: t, files: Vec::new() });
+                        }
+                    }
+                    Some("informational" | "model_fallback" | "model_refusal_fallback" | "model_consent_fallback" | "model_refusal_no_fallback") => {
+                        if let Some(t) = system_text(&v) {
+                            self.entries.push(Entry::Info(t));
+                        }
                     }
                     Some("compact_boundary") => self.entries.push(Entry::Info("── conversation compacted ──".into())),
                     _ => {}
                 }
             }
+            Some("rate_limit_event") => self.on_rate_limit(&v),
             Some("tool_progress") => {
                 if let Some(parent) = v.get("parent_tool_use_id").and_then(Value::as_str) {
                     let name = v.get("tool_name").and_then(Value::as_str).unwrap_or("tool").to_string();
@@ -492,6 +606,7 @@ impl Session {
             }
             Some("stream_event" | "assistant" | "user" | "prompt_suggestion") if self.discard_turn => {}
             Some("stream_event") => {
+                self.retry = None;
                 self.mark_remote_turn();
                 self.on_stream_event(&v["event"]);
             }
@@ -506,21 +621,73 @@ impl Session {
             }
             Some("user") => self.on_user(&v, false),
             Some("result") => {
+                self.retry = None;
                 self.live_text.clear();
                 self.status = Status::Idle;
                 self.busy_since = None;
                 self.unseen = true;
-                if v.get("is_error").and_then(Value::as_bool) == Some(true) {
+                if std::mem::take(&mut self.interrupted) {
+                    self.entries.push(Entry::Info("Interrupted".into()));
+                } else if v.get("is_error").and_then(Value::as_bool) == Some(true) {
                     let msg = v.get("result").and_then(Value::as_str).unwrap_or("error");
                     self.entries.push(Entry::Error(msg.to_string()));
                 }
                 self.entries.push(Entry::Done {
                     duration_ms: v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
-                    cost: v.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
                     turns: v.get("num_turns").and_then(Value::as_u64).unwrap_or(0),
                 });
             }
             _ => {}
+        }
+    }
+
+    fn on_hook_response(&mut self, v: &Value) {
+        let outcome = v.get("outcome").and_then(Value::as_str).unwrap_or("success");
+        let code = v.get("exit_code").and_then(Value::as_i64).unwrap_or(0);
+        if outcome == "success" && code == 0 {
+            return;
+        }
+        let name = v.get("hook_name").and_then(Value::as_str).unwrap_or("hook");
+        let detail = ["stderr", "output", "stdout"]
+            .iter()
+            .find_map(|k| v.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or_default();
+        // Exit code 2 is Claude Code's "block": the hook's stderr goes back to Claude as feedback.
+        let what = if code == 2 { "blocked".to_string() } else if outcome == "cancelled" { "cancelled".into() } else { format!("failed (exit {code})") };
+        let line = if detail.is_empty() { format!("{name} hook {what}") } else { format!("{name} hook {what}: {detail}") };
+        self.entries.push(Entry::Error(line));
+    }
+
+    fn on_rate_limit(&mut self, v: &Value) {
+        let Some(info) = v.get("rate_limit_info") else { return };
+        let status = info.get("status").and_then(Value::as_str).unwrap_or("allowed");
+        let kind = info.get("rateLimitType").and_then(Value::as_str).unwrap_or_default();
+        let key = format!("{status}/{kind}");
+        if self.rate_status.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        let first = self.rate_status.is_none();
+        self.rate_status = Some(key);
+        let window = match kind {
+            "five_hour" => "session",
+            "seven_day" => "weekly",
+            "seven_day_opus" => "weekly Opus",
+            "seven_day_sonnet" => "weekly Sonnet",
+            "overage" => "extra usage",
+            _ => "usage",
+        };
+        let used = info
+            .get("utilization")
+            .or_else(|| info.pointer(&format!("/unifiedWindows/{kind}/utilization")))
+            .and_then(Value::as_f64)
+            .map(|u| format!(" ({:.0}% used)", u * 100.0))
+            .unwrap_or_default();
+        let resets = info.get("resetsAt").and_then(Value::as_u64).map(|t| format!(" · resets {}", fmt_local_time(t))).unwrap_or_default();
+        match status {
+            "allowed" if first => {}
+            "allowed" => self.entries.push(Entry::Info(format!("Back under the {window} limit"))),
+            "allowed_warning" => self.entries.push(Entry::Info(format!("Approaching your {window} limit{used}{resets}"))),
+            _ => self.entries.push(Entry::Error(format!("{window} limit reached{used}{resets}"))),
         }
     }
 
@@ -552,11 +719,7 @@ impl Session {
                     if !t.trim().is_empty() {
                         let files = find_image_paths(t, &self.cwd)
                             .into_iter()
-                            .filter_map(|p| {
-                                let media = media_for_path(&p)?;
-                                let bytes = std::fs::read(&p).ok().filter(|b| b.len() < 30_000_000)?;
-                                Some((p, Img::from_bytes(bytes, ext_for_media(media))))
-                            })
+                            .filter_map(|p| Img::from_path(&p).map(|img| (p, img)))
                             .collect();
                         self.entries.push(Entry::Text { text: t.to_string(), files });
                     }
@@ -601,7 +764,12 @@ impl Session {
         }
         let content = v.pointer("/message/content");
         if let Some(s) = content.and_then(Value::as_str) {
-            if !is_internal_user_text(s) && v.get("isSynthetic").and_then(Value::as_bool) != Some(true) {
+            if is_interrupt_marker(s) {
+                // Live turns get their "Interrupted" line from the result; history only has this marker.
+                if from_history {
+                    self.entries.push(Entry::Info("Interrupted".into()));
+                }
+            } else if !is_internal_user_text(s) && v.get("isSynthetic").and_then(Value::as_bool) != Some(true) {
                 self.entries.push(Entry::User { text: s.to_string(), images: Vec::new() });
                 if !from_history {
                     self.mark_remote_turn();
@@ -617,6 +785,10 @@ impl Session {
                 Some("tool_result") => {
                     let id = b.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
                     let mut result = parse_tool_result(b);
+                    // Live stream says `tool_use_result`; saved transcripts say `toolUseResult`.
+                    if let Some(meta) = v.get("tool_use_result").or_else(|| v.get("toolUseResult")).filter(|m| m.is_object()) {
+                        result.meta = slim_meta(meta.clone());
+                    }
                     match self.tool_index.get(id).and_then(|&i| self.entries.get_mut(i)) {
                         Some(Entry::Tool { result: slot, name, input, .. }) => {
                             if name == "SendUserFile" && !result.is_error {
@@ -632,7 +804,11 @@ impl Session {
                 }
                 Some("text") if from_history || v.get("isSynthetic").and_then(Value::as_bool) != Some(true) => {
                     let t = b.get("text").and_then(Value::as_str).unwrap_or_default();
-                    if !is_internal_user_text(t) {
+                    if is_interrupt_marker(t) {
+                        if from_history {
+                            self.entries.push(Entry::Info("Interrupted".into()));
+                        }
+                    } else if !is_internal_user_text(t) {
                         text.push_str(t);
                     }
                 }
@@ -799,6 +975,7 @@ impl Session {
         if self.status != Status::Busy {
             return;
         }
+        self.interrupted = true;
         self.control(json!({"subtype": "interrupt"}));
         while !self.pending.is_empty() {
             self.answer_permission(false, None, false, "The user interrupted.");
@@ -1186,7 +1363,9 @@ fn scan_for_transcript(id: &str) -> bool {
 }
 
 pub fn find_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
-    const EXTS: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
+    const EXTS: [&str; 13] = [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".wmv", ".mpg",
+    ];
     let mut out: Vec<PathBuf> = Vec::new();
     for line in text.lines() {
         let lower = line.to_ascii_lowercase();
@@ -1232,6 +1411,30 @@ pub fn find_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The text of a system event that carries a human-readable line.
+fn system_text(v: &Value) -> Option<String> {
+    ["content", "message", "text"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// A Unix timestamp as local "14:00", or "Mon 14:00" when it is not within the next day.
+fn fmt_local_time(unix: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let local = unix as i64 + crate::log::local_offset_secs();
+    let (days, rem) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+    let time = format!("{:02}:{:02}", rem / 3600, rem % 3600 / 60);
+    if unix.saturating_sub(now) < 20 * 3600 {
+        return time;
+    }
+    // 1970-01-01 was a Thursday.
+    let day = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
+    format!("{day} {time}")
+}
+
 fn is_internal_user_text(t: &str) -> bool {
     let t = t.trim_start();
     t.starts_with("<command-") || t.starts_with("<local-command") || t.starts_with("<system-reminder>")
@@ -1248,9 +1451,7 @@ fn sent_file_images(input: &Value, cwd: &Path) -> Vec<Img> {
         .filter_map(|p| {
             let path = PathBuf::from(p);
             let path = if path.is_absolute() { path } else { cwd.join(path) };
-            let media = media_for_path(&path)?;
-            let bytes = std::fs::read(&path).ok().filter(|b| b.len() < 30_000_000)?;
-            Some(Img::from_bytes(bytes, ext_for_media(media)))
+            Img::from_path(&path)
         })
         .collect()
 }
@@ -1283,7 +1484,25 @@ fn parse_tool_result(b: &Value) -> ToolResult {
         }
         _ => {}
     }
-    ToolResult { text: cap_result_text(text), images, is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false) }
+    let text = rejection_text(&text).unwrap_or(text);
+    ToolResult { text: cap_result_text(text), images, is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false), meta: Value::Null }
+}
+
+/// The CLI's long "The user doesn't want to proceed…" notes to Claude, cut to the one line
+/// the terminal UI shows: "Interrupted by user", or the rejection with what the user said.
+fn rejection_text(text: &str) -> Option<String> {
+    let rest = text.trim_start().strip_prefix("The user doesn't want to proceed with this tool use.")?;
+    if let Some((_, said)) = rest.split_once("They said:") {
+        let said = said.trim();
+        return Some(if said.is_empty() { "Rejected by user".into() } else { format!("Rejected by user: {said}") });
+    }
+    let interrupted = rest.contains("interrupt") || rest.contains("stopped while running");
+    Some(if interrupted { "Interrupted by user" } else { "Rejected by user" }.into())
+}
+
+/// "[Request interrupted by user]" / "… for tool use]": the CLI's marker that a turn was stopped.
+fn is_interrupt_marker(t: &str) -> bool {
+    t.trim_start().starts_with("[Request interrupted by user")
 }
 
 const RESULT_TEXT_KEEP: usize = 60_000;

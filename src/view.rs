@@ -31,6 +31,7 @@ pub struct HeightCache {
     rows: Vec<Option<(u64, f32)>>,
     layout: Vec<Row>,
     layout_len: usize,
+    layout_rev: u64,
     textured: std::collections::HashSet<usize>,
 }
 
@@ -66,10 +67,15 @@ enum Lookup {
     Search,
     List,
     Other,
-    Edit,
     Web,
     Misc,
 }
+
+const EDIT_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
+const SUMMARY_TOOLS: [&str; 5] = ["Read", "NotebookRead", "Grep", "Glob", "LS"];
+/// Diff or file lines shown before "… +N lines"; the terminal UI shows about this many.
+const DIFF_PREVIEW_LINES: usize = 40;
+const WRITE_PREVIEW_LINES: usize = 10;
 
 const STANDALONE_TOOLS: [&str; 8] = ["Agent", "Task", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "TodoWrite", "SendUserFile", "PushNotification"];
 
@@ -119,16 +125,22 @@ fn shell_lookup(command: &str) -> Option<Lookup> {
 }
 
 fn lookup_kind(entry: &Entry) -> Option<Lookup> {
-    let Entry::Tool { name, input, .. } = entry else { return None };
+    let Entry::Tool { name, input, result, .. } = entry else { return None };
+    // A failed call stays visible on its own, error and all, as in the terminal UI.
+    if result.as_ref().is_some_and(|r| r.is_error) {
+        return None;
+    }
     match name.as_str() {
         "Read" | "NotebookRead" => Some(Lookup::Read),
         "Grep" | "Glob" => Some(Lookup::Search),
         "LS" => Some(Lookup::List),
         "Bash" | "PowerShell" if input.get("run_in_background").and_then(Value::as_bool) != Some(true) => {
-            Some(shell_lookup(input.get("command").and_then(Value::as_str).unwrap_or_default()).unwrap_or(Lookup::Other))
+            // Only read-only commands fold into a group; builds, tests and the like show their output.
+            shell_lookup(input.get("command").and_then(Value::as_str).unwrap_or_default())
         }
         "Bash" | "PowerShell" => None,
-        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => Some(Lookup::Edit),
+        // Edits always stand alone so their diffs are never folded away.
+        n if EDIT_TOOLS.contains(&n) => None,
         "WebSearch" | "WebFetch" => Some(Lookup::Web),
         n if STANDALONE_TOOLS.contains(&n) || n.to_lowercase().contains("artifact") => None,
         _ => Some(Lookup::Misc),
@@ -171,19 +183,17 @@ fn transcript_rows(entries: &[Entry], verbose: bool) -> Vec<Row> {
 }
 
 fn group_summary(entries: &[Entry], running: bool) -> String {
-    let mut counts = [0usize; 7];
+    let mut counts = [0usize; 6];
     for e in entries {
         if let Some(k) = lookup_kind(e) {
             counts[k as usize] += 1;
         }
     }
-    let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
-    let verbs: [(&str, &str, &str, &str); 7] = [
+    let verbs: [(&str, &str, &str, &str); 6] = [
         ("Read", "Reading", "file", "files"),
         ("Searched for", "Searching for", "pattern", "patterns"),
         ("Listed", "Listing", "directory", "directories"),
         ("Ran", "Running", "command", "commands"),
-        ("Made", "Making", "edit", "edits"),
         ("Made", "Making", "web request", "web requests"),
         ("Used", "Using", "other tool", "other tools"),
     ];
@@ -203,6 +213,10 @@ fn group_summary(entries: &[Entry], running: bool) -> String {
         text.push('…');
     }
     text
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
 fn group_ui(ui: &mut Ui, start: usize, members: &[Entry], md: &mut CommonMarkCache, lightbox: &mut Option<ImageRef>, session: &Session) {
@@ -277,9 +291,11 @@ pub fn transcript(
         let textured = std::mem::take(&mut heights.textured);
         *heights = HeightCache { width, verbose, textured, ..Default::default() };
     }
-    if heights.layout_len != session.entries.len() || heights.layout.is_empty() {
+    // A result can move a call out of a group (a failure) without adding entries.
+    if heights.layout_len != session.entries.len() || heights.layout_rev != session.rev || heights.layout.is_empty() {
         heights.layout = transcript_rows(&session.entries, verbose);
         heights.layout_len = session.entries.len();
+        heights.layout_rev = session.rev;
     }
     heights.rows.resize(session.entries.len(), None);
     let visible = ui.clip_rect().expand2(egui::vec2(0.0, OFFSCREEN_MARGIN));
@@ -352,6 +368,9 @@ pub fn transcript(
         bullet_row(ui, Color32::WHITE, |ui| {
             CommonMarkViewer::new().show(ui, md, &session.live_text);
         });
+    }
+    if let Some(retry) = &session.retry {
+        ui.label(RichText::new(retry).color(ACCENT).small());
     }
     prompt_above.filter(|&(_, bottom)| bottom < viewport_top).map(|(i, _)| i)
 }
@@ -451,14 +470,14 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
         Entry::Error(t) => {
             ui.label(RichText::new(t).color(RED).monospace().small());
         }
-        Entry::Done { duration_ms, cost, turns } => {
+        Entry::Done { duration_ms, turns } => {
             let secs = *duration_ms as f64 / 1000.0;
             let time = if secs >= 60.0 {
                 format!("{}m {:.0}s", (secs / 60.0) as u64, secs % 60.0)
             } else {
                 format!("{secs:.1}s")
             };
-            ui.label(RichText::new(format!("✻ Done in {time} · {turns} turns · ${cost:.3}")).color(DIM).small());
+            ui.label(RichText::new(format!("✻ Done in {time} · {}", plural(*turns as usize, "turn", "turns"))).color(DIM).small());
         }
     }
 }
@@ -596,7 +615,10 @@ fn tool_ui(
                 }
             }
         }
-        if open {
+        let edit = EDIT_TOOLS.contains(&name);
+        if edit {
+            edit_ui(ui, id, name, input, result, open, md);
+        } else if open {
             tool_input_ui(ui, name, input, md);
         }
         if !children.is_empty() {
@@ -618,10 +640,22 @@ fn tool_ui(
         if !r.images.is_empty() {
             thumbs(ui, &r.images, lightbox);
         }
-        if r.text.trim().is_empty() || (shell && !open) {
+        if edit || r.text.trim().is_empty() {
             return;
         }
-        let full = verbose || shell;
+        if SUMMARY_TOOLS.contains(&name) && !r.is_error {
+            glyph_row(ui, "⎿", |ui| {
+                ui.label(RichText::new(result_summary(name, r)).monospace().small().color(DIM));
+                if open {
+                    egui::ScrollArea::vertical().id_salt((id, "full")).max_height(400.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(clip(&r.text, 60_000)).monospace().small()).wrap());
+                    });
+                }
+            });
+            return;
+        }
+        // Shell output previews like any other result; opening the call shows all of it.
+        let full = verbose || (shell && open);
         let lines: Vec<&str> = r.text.lines().collect();
         let preview: String = lines.iter().take(4).copied().collect::<Vec<_>>().join("\n");
         let color = if r.is_error { RED } else { DIM };
@@ -642,6 +676,162 @@ fn tool_ui(
             }
         });
     });
+}
+
+/// "Read 120 lines", "Found 4 files": what the terminal UI shows for lookups instead of their output.
+fn result_summary(name: &str, r: &ToolResult) -> String {
+    let m = &r.meta;
+    let num = |p: &str| m.pointer(p).and_then(Value::as_u64).map(|n| n as usize);
+    let lines = r.text.lines().filter(|l| !l.trim().is_empty()).count();
+    match name {
+        "Read" | "NotebookRead" => match m.get("type").and_then(Value::as_str) {
+            Some("image") => "Read image".into(),
+            Some("pdf") => "Read PDF".into(),
+            Some("notebook") => format!("Read {}", plural(m.pointer("/file/cells").and_then(Value::as_array).map_or(lines, Vec::len), "cell", "cells")),
+            _ => format!("Read {}", plural(num("/file/numLines").unwrap_or(lines), "line", "lines")),
+        },
+        "Grep" => match m.get("mode").and_then(Value::as_str) {
+            Some("content") => format!("Found {}", plural(num("/numLines").unwrap_or(lines), "line", "lines")),
+            Some("count") => format!("Found {}", plural(num("/numMatches").unwrap_or(lines), "match", "matches")),
+            _ => format!("Found {}", plural(num("/numFiles").unwrap_or(lines), "file", "files")),
+        },
+        "Glob" => {
+            let more = if m.get("truncated").and_then(Value::as_bool) == Some(true) { " (truncated)" } else { "" };
+            format!("Found {}{more}", plural(num("/numFiles").unwrap_or(lines), "file", "files"))
+        }
+        _ => format!("Listed {}", plural(lines, "path", "paths")),
+    }
+}
+
+/// Edit/Write/MultiEdit/NotebookEdit: a real diff from the CLI's hunks, shown without a click,
+/// the way the terminal UI does. Falls back to the call's input before the result arrives.
+fn edit_ui(ui: &mut Ui, id: &str, name: &str, input: &Value, result: Option<&ToolResult>, open: bool, md: &mut CommonMarkCache) {
+    if let Some(r) = result.filter(|r| r.is_error) {
+        glyph_row(ui, "⎿", |ui| {
+            ui.add(egui::Label::new(RichText::new(clip(&r.text, if open { 60_000 } else { 600 })).monospace().small().color(RED)).wrap());
+        });
+        if !open {
+            return;
+        }
+    }
+    let meta = result.map(|r| &r.meta).unwrap_or(&Value::Null);
+    let hunks = meta.get("structuredPatch").and_then(Value::as_array).filter(|h| !h.is_empty());
+    if let Some(hunks) = hunks {
+        let lines = || hunks.iter().filter_map(|h| h.get("lines").and_then(Value::as_array)).flatten().filter_map(Value::as_str);
+        let added = lines().filter(|l| l.starts_with('+')).count();
+        let removed = lines().filter(|l| l.starts_with('-')).count();
+        let summary = match (added, removed) {
+            (a, 0) => format!("Added {}", plural(a, "line", "lines")),
+            (0, r) => format!("Removed {}", plural(r, "line", "lines")),
+            (a, r) => format!("{} and {}", plural(a, "addition", "additions"), plural(r, "removal", "removals")),
+        };
+        glyph_row(ui, "⎿", |ui| {
+            ui.label(RichText::new(summary).monospace().small().color(DIM));
+            diff_ui(ui, hunks, open);
+        });
+        return;
+    }
+    let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default();
+    match name {
+        "Write" => {
+            let content = meta.get("content").and_then(Value::as_str).unwrap_or_else(|| s("content"));
+            let total = content.lines().count();
+            glyph_row(ui, "⎿", |ui| {
+                ui.label(RichText::new(format!("Wrote {}", plural(total, "line", "lines"))).monospace().small().color(DIM));
+                numbered_ui(ui, content, if open { usize::MAX } else { WRITE_PREVIEW_LINES });
+            });
+        }
+        "Edit" => {
+            glyph_row(ui, "⎿", |ui| {
+                diff_block(ui, s("old_string"), RED, "-");
+                diff_block(ui, s("new_string"), GREEN, "+");
+            });
+        }
+        "MultiEdit" => {
+            glyph_row(ui, "⎿", |ui| {
+                for (k, e) in input.get("edits").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                    ui.push_id((id, k), |ui| {
+                        diff_block(ui, e.get("old_string").and_then(Value::as_str).unwrap_or_default(), RED, "-");
+                        diff_block(ui, e.get("new_string").and_then(Value::as_str).unwrap_or_default(), GREEN, "+");
+                    });
+                }
+            });
+        }
+        _ => {
+            if open {
+                code(ui, s("new_source"), md);
+            }
+        }
+    }
+}
+
+/// Unified-diff hunks with old/new line numbers, like the terminal UI's edit view.
+fn diff_ui(ui: &mut Ui, hunks: &[Value], open: bool) {
+    let max_line = hunks
+        .iter()
+        .map(|h| {
+            let n = |k: &str| h.get(k).and_then(Value::as_u64).unwrap_or(0);
+            (n("oldStart") + n("oldLines")).max(n("newStart") + n("newLines"))
+        })
+        .max()
+        .unwrap_or(0);
+    let width = max_line.to_string().len();
+    let limit = if open { usize::MAX } else { DIFF_PREVIEW_LINES };
+    let size = ui.style().text_styles[&egui::TextStyle::Monospace].size * 0.85;
+    let font = egui::FontId::monospace(size);
+    let mut job = egui::text::LayoutJob::default();
+    let mut shown = 0;
+    let mut total = 0;
+    for (k, h) in hunks.iter().enumerate() {
+        let mut old = h.get("oldStart").and_then(Value::as_u64).unwrap_or(1);
+        let mut new = h.get("newStart").and_then(Value::as_u64).unwrap_or(1);
+        let lines: Vec<&str> = h.get("lines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        total += lines.len();
+        if k > 0 && shown < limit {
+            job.append(&format!("\n{:>width$}  …", ""), 0.0, egui::TextFormat::simple(font.clone(), DIM));
+        }
+        for line in lines {
+            let (sign, body) = line.split_at(line.chars().next().map_or(0, char::len_utf8));
+            let (num, color, bg) = match sign {
+                "-" => {
+                    old += 1;
+                    (old - 1, Color32::from_rgb(0xf0, 0xa0, 0xa0), RED.gamma_multiply(0.18))
+                }
+                "+" => {
+                    new += 1;
+                    (new - 1, Color32::from_rgb(0xa8, 0xe0, 0xb0), GREEN.gamma_multiply(0.18))
+                }
+                _ => {
+                    old += 1;
+                    new += 1;
+                    (new - 1, Color32::from_gray(0xb0), Color32::TRANSPARENT)
+                }
+            };
+            if shown >= limit {
+                continue;
+            }
+            let nl = if shown == 0 { "" } else { "\n" };
+            shown += 1;
+            job.append(&format!("{nl}{num:>width$} "), 0.0, egui::TextFormat::simple(font.clone(), DIM));
+            let sign = if sign.is_empty() { " " } else { sign };
+            job.append(&format!("{sign} {body}"), 0.0, egui::TextFormat { background: bg, ..egui::TextFormat::simple(font.clone(), color) });
+        }
+    }
+    ui.add(egui::Label::new(job).wrap());
+    if total > shown {
+        ui.label(RichText::new(format!("… +{} lines (click the call to show all)", total - shown)).small().color(DIM));
+    }
+}
+
+/// File content with line numbers, cut to `limit` lines.
+fn numbered_ui(ui: &mut Ui, content: &str, limit: usize) {
+    let total = content.lines().count();
+    let width = total.to_string().len();
+    let body: String = content.lines().take(limit).enumerate().map(|(k, l)| format!("{:>width$}  {l}\n", k + 1)).collect();
+    ui.add(egui::Label::new(RichText::new(body.trim_end()).monospace().small().color(Color32::from_gray(0xb0))).wrap());
+    if total > limit {
+        ui.label(RichText::new(format!("… +{} lines (click the call to show all)", total - limit)).small().color(DIM));
+    }
 }
 
 fn todo_ui(ui: &mut Ui, input: &Value, color: Color32) {
@@ -855,21 +1045,83 @@ pub fn thumbs(ui: &mut Ui, images: &[Img], lightbox: &mut Option<ImageRef>) {
                     .sense(Sense::click()),
             );
             image_menu(&r, img);
-            if r.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
-                *lightbox = Some(ImageRef::Bytes(img.clone()));
+            activate(ui, r, img, lightbox);
+        }
+    });
+}
+
+/// Draws a play badge over a video's poster frame. No-op for still images.
+pub fn play_badge(ui: &Ui, resp: &egui::Response, img: &Img) {
+    if img.video.is_none() {
+        return;
+    }
+    let c = resp.rect.center();
+    let r = (resp.rect.height().min(resp.rect.width()) * 0.18).clamp(10.0, 26.0);
+    let p = ui.painter();
+    p.circle_filled(c, r, Color32::from_black_alpha(if resp.hovered() { 200 } else { 150 }));
+    let t = r * 0.45;
+    p.add(egui::Shape::convex_polygon(
+        vec![c + Vec2::new(-t * 0.7, -t), c + Vec2::new(t * 1.1, 0.0), c + Vec2::new(-t * 0.7, t)],
+        Color32::WHITE,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// Click handling shared by every thumbnail: videos open in the system player, images zoom.
+fn activate(ui: &Ui, r: egui::Response, img: &Img, lightbox: &mut Option<ImageRef>) {
+    play_badge(ui, &r, img);
+    let r = match &img.video {
+        Some(path) => r.on_hover_text(format!("Play {}", path.display())).on_hover_cursor(egui::CursorIcon::PointingHand),
+        None => r.on_hover_cursor(egui::CursorIcon::ZoomIn),
+    };
+    if r.clicked() {
+        match &img.video {
+            Some(path) => {
+                // explorer.exe misreads forward-slash paths and opens Documents instead.
+                let native = path.to_string_lossy().replace('/', "\\");
+                let _ = std::process::Command::new("explorer.exe").arg(native).spawn();
+            }
+            None => *lightbox = Some(ImageRef::Bytes(img.clone())),
+        }
+    }
+}
+
+/// Right-click menu on an image or video thumbnail: copy the picture, copy the file itself
+/// (pasteable into Explorer, Discord, etc.), or reveal it in Explorer.
+pub fn image_menu(resp: &egui::Response, img: &Img) {
+    resp.context_menu(|ui| {
+        if img.video.is_none() && ui.button("Copy image").clicked() {
+            copy_image(img);
+            ui.close();
+        }
+        if let Some(path) = &img.path {
+            let label = if img.video.is_some() { "Copy video" } else { "Copy file" };
+            if ui.button(label).clicked() {
+                copy_file(path);
+                ui.close();
+            }
+            if ui.button("Open file location").clicked() {
+                reveal_in_explorer(path);
+                ui.close();
             }
         }
     });
 }
 
-/// Right-click menu on an image widget offering to copy it to the clipboard.
-pub fn image_menu(resp: &egui::Response, img: &Img) {
-    resp.context_menu(|ui| {
-        if ui.button("Copy image").clicked() {
-            copy_image(img);
-            ui.close();
-        }
-    });
+/// Puts the file on the clipboard as a file drop, like Ctrl+C in Explorer.
+pub fn copy_file(path: &Path) {
+    let native = std::path::PathBuf::from(path.to_string_lossy().replace('/', "\\"));
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        let _ = cb.set().file_list(&[native]);
+    }
+}
+
+/// Opens an Explorer window on the file's folder with the file selected.
+pub fn reveal_in_explorer(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    let native = path.to_string_lossy().replace('/', "\\");
+    // explorer parses its own command line: /select, must be followed directly by the quoted path.
+    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{native}\"")).spawn();
 }
 
 /// Decodes the image and puts it on the system clipboard, off the UI thread.
@@ -896,9 +1148,8 @@ fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<ImageRe
                 .sense(Sense::click()),
         );
         image_menu(&r, img);
-        if r.on_hover_text(path.display().to_string()).on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
-            *lightbox = Some(ImageRef::Bytes(img.clone()));
-        }
+        let r = if img.video.is_some() { r } else { r.on_hover_text(path.display().to_string()) };
+        activate(ui, r, img, lightbox);
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         ui.label(RichText::new(name).small().color(DIM));
     });

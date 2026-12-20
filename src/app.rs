@@ -12,6 +12,14 @@ const PANE_BG: Color32 = Color32::from_gray(0x0c);
 const BORDER: Color32 = Color32::from_gray(0x2a);
 const FOCUS: Color32 = Color32::from_rgb(0x3b, 0x78, 0xff);
 const GAP: f32 = 4.0;
+/// Width of each of the minimise / maximise / close buttons in the tab bar.
+const CHROME_BTN_W: f32 = 46.0;
+/// Empty tab-bar space always kept free (about a centimetre) to grab and move the window by.
+const DRAG_MIN_W: f32 = 40.0;
+/// Space taken by the "+" new-tab button, including its item spacing.
+const PLUS_W: f32 = 28.0;
+/// Narrowest a tab gets when there are too many to fit.
+const MIN_TAB_W: f32 = 44.0;
 const PALETTE: [[u8; 3]; 7] = [
     [0x2e, 0x7d, 0x32],
     [0x15, 0x65, 0xc0],
@@ -163,7 +171,6 @@ pub struct App {
     lightbox: Option<ImageRef>,
     file_view: Option<view::FileView>,
     focus_input: bool,
-    renaming: Option<(usize, String)>,
     settings: Option<(usize, TabConfig)>,
     dirty: bool,
     click_refocus: bool,
@@ -186,7 +193,6 @@ impl App {
             lightbox: None,
             file_view: None,
             focus_input: true,
-            renaming: None,
             settings: None,
             dirty: false,
             click_refocus: false,
@@ -368,33 +374,49 @@ impl App {
     }
 
     fn tab_bar(&mut self, ui: &mut Ui) {
-        let mut close = None;
         let mut select = None;
-        let mut change_dir = None;
         let mut add = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            let tab_font = FontId::proportional(12.5);
+            // Natural tab widths, then a shared cap so the tabs shrink (shortest keep their size) and
+            // the "+" button, a free strip to drag the window by, and the window buttons always fit.
+            let natural: Vec<f32> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(i, tab)| {
+                    let label = format!("{} {}", i + 1, tab.cfg.name);
+                    let w = ui.painter().layout_no_wrap(label, tab_font.clone(), Color32::WHITE).size().x;
+                    (w + 40.0).max(150.0)
+                })
+                .collect();
+            let mut budget = ui.available_width()
+                - CHROME_BTN_W * 3.0
+                - DRAG_MIN_W
+                - PLUS_W
+                - 6.0
+                - self.tabs.len() as f32 * ui.spacing().item_spacing.x;
+            let mut sorted: Vec<f32> = natural.clone();
+            sorted.sort_by(f32::total_cmp);
+            let mut left = sorted.len() as f32;
+            for w in &sorted {
+                if *w <= budget / left {
+                    budget -= w;
+                    left -= 1.0;
+                } else {
+                    break;
+                }
+            }
+            let cap = if left > 0.0 { budget / left } else { f32::INFINITY };
             for (i, tab) in self.tabs.iter_mut().enumerate() {
                 let active = i == self.active;
-                if let Some((ri, buf)) = self.renaming.as_mut().filter(|(ri, _)| *ri == i) {
-                    let r = ui.add(egui::TextEdit::singleline(buf).desired_width(140.0));
-                    r.request_focus();
-                    if r.lost_focus() {
-                        if !buf.trim().is_empty() {
-                            tab.cfg.name = buf.trim().to_string();
-                        }
-                        let _ = ri;
-                        self.renaming = None;
-                        self.dirty = true;
-                    }
-                    continue;
-                }
                 let [r, g, b] = tab.cfg.color;
                 let base = Color32::from_rgb(r, g, b);
                 let fill = if active { base } else { base.gamma_multiply(0.45) };
                 let label = format!("{} {}", i + 1, tab.cfg.name);
-                let galley = ui.painter().layout_no_wrap(label, FontId::proportional(12.5), Color32::WHITE);
-                let width = (galley.size().x + 60.0).max(150.0);
+                let galley = ui.painter().layout_no_wrap(label, tab_font.clone(), Color32::WHITE);
+                let width = natural[i].min(cap).max(MIN_TAB_W);
                 let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
                 ui.painter().rect_filled(rect, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, fill);
                 let mut text_x = rect.left() + 12.0;
@@ -405,17 +427,13 @@ impl App {
                     ui.painter().circle_filled(pos2(text_x + 3.0, rect.center().y), 3.5, Color32::WHITE);
                     text_x += 12.0;
                 }
-                ui.painter().galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
-                let x_rect = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), Vec2::splat(18.0));
-                let x_resp = ui.interact(x_rect, ui.scope_id().with(("close", tab.cfg.id)), Sense::click());
-                if x_resp.hovered() {
-                    ui.painter().rect_filled(x_rect, 3, Color32::from_white_alpha(30));
-                }
-                ui.painter().text(x_rect.center(), Align2::CENTER_CENTER, "×", FontId::proportional(15.0), Color32::WHITE);
-                if x_resp.clicked() {
-                    close = Some(i);
-                } else if resp.double_clicked() {
-                    self.renaming = Some((i, tab.cfg.name.clone()));
+                let text_clip = Rect::from_min_max(rect.min, pos2(rect.right() - 10.0, rect.bottom()));
+                ui.painter()
+                    .with_clip_rect(text_clip.intersect(ui.clip_rect()))
+                    .galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
+                if resp.double_clicked() {
+                    self.settings = Some((i, tab.cfg.clone()));
+                    select = Some(i);
                 } else if resp.clicked() {
                     select = Some(i);
                 }
@@ -424,37 +442,14 @@ impl App {
                         self.settings = Some((i, tab.cfg.clone()));
                         ui.close();
                     }
-                    ui.separator();
-                    if ui.button("Rename").clicked() {
-                        self.renaming = Some((i, tab.cfg.name.clone()));
-                        ui.close();
-                    }
-                    if ui.button("Change folder…").clicked() {
-                        change_dir = Some(i);
-                        ui.close();
-                    }
-                    ui.menu_button("Colour", |ui| {
-                        for c in PALETTE {
-                            let (r, _) = ui.allocate_exact_size(vec2(80.0, 16.0), Sense::click());
-                            ui.painter().rect_filled(r, 2, Color32::from_rgb(c[0], c[1], c[2]));
-                            if ui.interact(r, ui.scope_id().with(c), Sense::click()).clicked() {
-                                tab.cfg.color = c;
-                                self.dirty = true;
-                                ui.close();
-                            }
-                        }
-                    });
-                    if ui.button("Close tab").clicked() {
-                        close = Some(i);
-                        ui.close();
-                    }
                 });
             }
             ui.add_space(6.0);
-            if ui.add(egui::Button::new(RichText::new("+").size(18.0)).frame(false)).on_hover_text("New tab (Ctrl+T)").clicked() {
+            let plus = egui::Button::new(RichText::new("+").size(18.0)).frame(false);
+            if ui.add_sized(vec2(PLUS_W - ui.spacing().item_spacing.x, 30.0), plus).on_hover_text("New tab (Ctrl+T)").clicked() {
                 add = true;
             }
-            let ctrl_w = 46.0 * 3.0;
+            let ctrl_w = CHROME_BTN_W * 3.0;
             let rest = ui.available_rect_before_wrap();
             let bar = ui.max_rect();
             let drag_rect = Rect::from_min_max(pos2(rest.left(), bar.top()), pos2(rest.right() - ctrl_w, bar.bottom()));
@@ -468,12 +463,15 @@ impl App {
             let mut x = rest.right() - ctrl_w;
             let icons = [ChromeIcon::Minimise, if maximized { ChromeIcon::Restore } else { ChromeIcon::Maximise }, ChromeIcon::Close];
             for icon in icons {
-                let r = Rect::from_min_max(pos2(x, bar.top()), pos2(x + 46.0, bar.bottom()));
-                x += 46.0;
+                let r = Rect::from_min_max(pos2(x, bar.top()), pos2(x + CHROME_BTN_W, bar.bottom()));
+                x += CHROME_BTN_W;
                 if window_button(ui, r, icon) {
                     let cmd = match icon {
                         ChromeIcon::Minimise => egui::ViewportCommand::Minimized(true),
-                        ChromeIcon::Close => egui::ViewportCommand::Close,
+                        ChromeIcon::Close => {
+                            log!("close: title-bar close button clicked");
+                            egui::ViewportCommand::Close
+                        }
                         _ => egui::ViewportCommand::Maximized(!maximized),
                     };
                     ui.send_viewport_cmd(cmd);
@@ -488,20 +486,18 @@ impl App {
             self.focus_input = true;
             self.dirty = true;
         }
-        if let Some(i) = change_dir {
-            if let Some(dir) = rfd::FileDialog::new().set_directory(&self.tabs[i].cfg.cwd).pick_folder() {
-                self.tabs[i].cfg.cwd = dir;
-                self.dirty = true;
-            }
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
         }
-        if let Some(i) = close {
-            self.tabs.remove(i);
-            self.active = self.active.min(self.tabs.len().saturating_sub(1));
-            if i < self.active {
-                self.active -= 1;
-            }
-            self.dirty = true;
+        self.tabs.remove(i);
+        if i < self.active {
+            self.active -= 1;
         }
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        self.dirty = true;
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -509,7 +505,10 @@ impl App {
         let i = *i;
         let mut save = false;
         let mut cancel = false;
+        let mut close_tab = false;
         let mut open = true;
+        let mut move_to = None;
+        let count = self.tabs.len();
         egui::Window::new("Tab settings")
             .collapsible(false)
             .resizable(false)
@@ -520,6 +519,24 @@ impl App {
                 egui::Grid::new("tab_settings").num_columns(2).spacing(vec2(12.0, 10.0)).show(ui, |ui| {
                     ui.label("Name");
                     ui.add(egui::TextEdit::singleline(&mut edit.name).desired_width(360.0));
+                    ui.end_row();
+
+                    ui.label("Position");
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(i > 0, egui::Button::new("First")).on_hover_text("Move to start").clicked() {
+                            move_to = Some(0);
+                        }
+                        if ui.add_enabled(i > 0, egui::Button::new("← Left")).on_hover_text("Move left").clicked() {
+                            move_to = Some(i - 1);
+                        }
+                        ui.label(format!("{} of {}", i + 1, count));
+                        if ui.add_enabled(i + 1 < count, egui::Button::new("Right →")).on_hover_text("Move right").clicked() {
+                            move_to = Some(i + 1);
+                        }
+                        if ui.add_enabled(i + 1 < count, egui::Button::new("Last")).on_hover_text("Move to end").clicked() {
+                            move_to = Some(count - 1);
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Folder");
@@ -594,8 +611,33 @@ impl App {
                     if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
                         cancel = true;
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(RichText::new("Close tab").color(view::RED));
+                        if ui.add(btn).on_hover_text("Close this tab and its panes").clicked() {
+                            close_tab = true;
+                        }
+                    });
                 });
             });
+        if close_tab {
+            self.settings = None;
+            self.close_tab(i);
+            return;
+        }
+        if let Some(to) = move_to.filter(|&to| to != i && to < self.tabs.len()) {
+            // Reorder right away (not on Save) so the tab bar shows the new spot while the window is open.
+            let active_id = self.tabs.get(self.active).map(|t| t.cfg.id);
+            let tab = self.tabs.remove(i);
+            self.tabs.insert(to, tab);
+            if let Some(id) = active_id {
+                self.active = self.tabs.iter().position(|t| t.cfg.id == id).unwrap_or(self.active);
+            }
+            if let Some((idx, _)) = self.settings.as_mut() {
+                *idx = to;
+            }
+            self.dirty = true;
+            return;
+        }
         if save {
             if let Some((_, edit)) = self.settings.take() {
                 if let Some(tab) = self.tabs.get_mut(i) {
@@ -1321,6 +1363,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        log!("on_exit: window closing, saving state");
         self.save_state(true);
     }
 }

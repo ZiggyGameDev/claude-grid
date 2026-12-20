@@ -234,14 +234,15 @@ pub fn footer(ui: &mut Ui, f: FooterCtx) -> Option<FooterAction> {
     let FooterCtx { inp, attachments, session, md, focused, focus_request, input_id } = f;
     let action = body(ui, inp, attachments, session, md, focused, focus_request, input_id);
     if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        if session.status == Status::Busy {
-            session.interrupt();
-        } else if inp.help || inp.model_picker || inp.tasks_panel {
+        // Overlays close first, so esc on a /btw card (usually asked while Claude works) doesn't interrupt.
+        if inp.help || inp.model_picker || inp.tasks_panel {
             inp.help = false;
             inp.model_picker = false;
             inp.tasks_panel = false;
         } else if !session.side.is_empty() {
             session.side.clear();
+        } else if session.status == Status::Busy {
+            session.interrupt();
         } else if !inp.text.is_empty() {
             inp.text.clear();
         } else {

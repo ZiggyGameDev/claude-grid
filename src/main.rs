@@ -1,15 +1,20 @@
 #![windows_subsystem = "windows"]
 
+#[macro_use]
+mod log;
 mod app;
 mod dwrite;
 mod feed;
 mod footer;
+mod media;
 mod session;
 mod view;
 
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
+    log::install_panic_hook();
+    log!("start: v{} exe {} elevated {}", env!("CARGO_PKG_VERSION"), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(), is_elevated());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Claude Grid")
@@ -20,7 +25,7 @@ fn main() -> eframe::Result {
             .with_resizable(true),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Claude Grid",
         options,
         Box::new(|cc| {
@@ -28,7 +33,12 @@ fn main() -> eframe::Result {
             setup_style(&cc.egui_ctx);
             Ok(Box::new(app::App::new()))
         }),
-    )
+    );
+    match &result {
+        Ok(()) => log!("exit: event loop ended normally"),
+        Err(e) => log!("exit: eframe error: {e}"),
+    }
+    result
 }
 
 fn setup_style(ctx: &egui::Context) {
@@ -125,5 +135,30 @@ fn light_hinting() -> egui::FontTweak {
             preserve_linear_metrics: true,
         }),
         ..Default::default()
+    }
+}
+
+/// Whether this process runs with an elevated (administrator) token; logged at startup.
+fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
     }
 }

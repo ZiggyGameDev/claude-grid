@@ -101,6 +101,7 @@ pub fn list_ui(ui: &mut Ui, items: &[FeedItem], max_height: f32) -> Option<usize
                                         for img in images {
                                             let r = ui.add(egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).max_size(PROMPT_THUMB).corner_radius(3).sense(Sense::click()));
                                             view::image_menu(&r, img);
+                                            view::play_badge(ui, &r, img);
                                             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                                 jump = Some(*entry);
                                             }
@@ -117,7 +118,8 @@ pub fn list_ui(ui: &mut Ui, items: &[FeedItem], max_height: f32) -> Option<usize
                 FeedItem::Image { entry, img, label } => {
                     let resp = row(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.add(egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).fit_to_original_size(1.0).max_size(THUMB).corner_radius(4));
+                            let r = ui.add(egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).fit_to_original_size(1.0).max_size(THUMB).corner_radius(4));
+                            view::play_badge(ui, &r, img);
                             ui.add(egui::Label::new(RichText::new(label).small().color(DIM)).truncate().selectable(false));
                         });
                     });
