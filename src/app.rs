@@ -125,6 +125,33 @@ fn config_path() -> PathBuf {
     dirs::config_dir().unwrap_or_default().join("claude-grid").join("state.json")
 }
 
+/// Tabs from `restore.json` beside the state file are put in front of the current ones (skipping
+/// any already open), then the file is renamed so it applies once. Panes come back empty, each
+/// remembering its last conversation.
+fn merge_restore_file(cfg: &mut Config) -> bool {
+    let path = config_path().with_file_name("restore.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return false };
+    let _ = std::fs::rename(&path, path.with_file_name("restore.done.json"));
+    let restored: Config = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            log!("restore: could not read restore.json: {e}");
+            return false;
+        }
+    };
+    let mut add: Vec<TabConfig> = restored
+        .tabs
+        .into_iter()
+        .filter(|t| !cfg.tabs.iter().any(|c| c.id == t.id))
+        .map(|t| TabConfig { live: Vec::new(), running: Vec::new(), ..t })
+        .collect();
+    log!("restore: adding {} tabs from restore.json", add.len());
+    cfg.active += add.len();
+    add.append(&mut cfg.tabs);
+    cfg.tabs = add;
+    true
+}
+
 pub fn config_dir() -> PathBuf {
     config_path().parent().map(PathBuf::from).unwrap_or_default()
 }
@@ -254,10 +281,11 @@ struct HandingOff {
 
 impl App {
     pub fn new(ctx: &egui::Context, handoff: Option<(Handoff, PathBuf)>) -> Self {
-        let cfg: Config = std::fs::read_to_string(config_path())
+        let mut cfg: Config = std::fs::read_to_string(config_path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let merged = merge_restore_file(&mut cfg);
         let tabs: Vec<Tab> = cfg.tabs.into_iter().map(Tab::new).collect();
         let active = cfg.active.min(tabs.len().saturating_sub(1));
         // Older state files lack the stamp; the file's own modified time is close enough.
@@ -278,7 +306,7 @@ impl App {
             file_view: None,
             focus_input: true,
             settings: None,
-            dirty: false,
+            dirty: merged,
             click_refocus: false,
             autostart: if restore.is_some() { None } else { std::env::args().skip_while(|a| a != "--prompt").nth(1) },
             transcript_rects: Vec::new(),
@@ -349,7 +377,7 @@ impl App {
             ui.add_space(12.0);
             let options = [
                 ("Resume last setup", "Reopen every tab and continue each conversation.", "Enter"),
-                ("Start fresh", "Open an empty window. The old setup is saved to state.prev.json.", "Esc"),
+                ("Start fresh", "Keep every tab, but open their grids empty.", "Esc"),
             ];
             for (i, (title, detail, key)) in options.into_iter().enumerate() {
                 let (rect, resp) = ui.allocate_exact_size(vec2(480.0, 52.0), Sense::click());
@@ -379,11 +407,10 @@ impl App {
             }
             Some(_) => {
                 self.startup_choice = None;
-                log!("startup: starting fresh");
+                log!("startup: starting fresh; tabs kept, no sessions reopened");
                 let path = config_path();
                 let _ = std::fs::copy(&path, path.with_file_name("state.prev.json"));
-                self.tabs.clear();
-                self.active = 0;
+                self.focus_input = true;
                 self.dirty = true;
             }
             None => {}
@@ -627,7 +654,11 @@ impl App {
             tab.focused = th.focused.min(tab.panes.len() - 1);
             tab.zoomed = th.zoomed;
         }
-        self.active = h.active.min(self.tabs.len().saturating_sub(1));
+        self.active = h
+            .tabs
+            .get(h.active)
+            .and_then(|th| self.tabs.iter().position(|t| t.cfg.id == th.id))
+            .unwrap_or_else(|| h.active.min(self.tabs.len().saturating_sub(1)));
         self.focus_input = true;
     }
 
