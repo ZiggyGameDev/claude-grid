@@ -597,7 +597,7 @@ impl Session {
                             .or_else(|| self.background.iter().find(|t| t.id == id).map(|t| t.desc.clone()))
                             .unwrap_or_else(|| "Background task".into());
                         let status = v.get("status").and_then(Value::as_str).unwrap_or("finished");
-                        let line = format!("{summary} · {status}");
+                        let line = task_note(&summary, status);
                         self.entries.push(if status == "failed" { Entry::Error(line) } else { Entry::Info(line) });
                     }
                     Some("local_command_output") => {
@@ -1784,6 +1784,17 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn task_notes_are_one_short_line() {
+        let script = format!("cd /a; cat > b.py <<'E'\nprint(\"hi\")\n{}\nE", "x = 1\n".repeat(200));
+        let note = super::task_note(&format!("Background command \"{script}\" completed (exit code 0)"), "completed");
+        assert!(note.starts_with("Background command \"cd /a; cat") && note.ends_with("…\" completed"), "{note}");
+        assert!(!note.contains('\n') && note.chars().count() < 100, "{note}");
+        let failed = super::task_note("Background command \"Build\" failed with exit code 2", "failed");
+        assert_eq!(failed, "Background command \"Build\" failed with exit code 2");
+        assert_eq!(super::task_note("Background task", "stopped"), "Background task · stopped");
+    }
+
+    #[test]
     #[ignore]
     fn list_tsic_sessions() {
         let cwd = std::path::Path::new(r"C:\Users\Administrator\Documents\Unreal Projects\TSIC");
@@ -1794,6 +1805,19 @@ mod tests {
             println!("{} | {} | {}", &s.id[..8], s.title, s.prompt.chars().take(80).collect::<String>());
         }
     }
+}
+
+/// One short line for a finished background task. The CLI's summary quotes the whole command when
+/// the call had no description, so the quoted part is cut and the outcome after it kept.
+fn task_note(summary: &str, status: &str) -> String {
+    let short = match (summary.find('"'), summary.rfind('"')) {
+        (Some(a), Some(b)) if a < b => {
+            format!("{}\"{}\"{}", one_line(&summary[..a], 40) + " ", one_line(&summary[a + 1..b], 60), summary[b + 1..].replace(" (exit code 0)", ""))
+        }
+        _ => summary.to_string(),
+    };
+    let short = one_line(&short, 160);
+    if short.contains(status) { short } else { format!("{short} · {status}") }
 }
 
 /// `text` with whitespace runs (newlines included) collapsed, cut to `max` characters with an ellipsis.

@@ -306,7 +306,7 @@ fn group_ui(ui: &mut Ui, start: usize, members: &[Entry], md: &mut CommonMarkCac
     };
     if running {
         let current = members.iter().rev().find_map(|e| match e {
-            Entry::Tool { name, input, result: None, .. } => Some(tool_summary(name, input)),
+            Entry::Tool { name, input, result: None, .. } => Some(row_summary(name, input).0),
             _ => None,
         });
         if let Some(c) = current {
@@ -659,6 +659,40 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
     s
 }
 
+/// The collapsed row's text: a shell call shows its description, or failing that the start of its
+/// command without the leading `cd`. The flag says whether the text is code. Opening the row shows it all.
+fn row_summary(name: &str, input: &Value) -> (String, bool) {
+    if !matches!(name, "Bash" | "PowerShell") {
+        return (tool_summary(name, input), false);
+    }
+    let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().trim();
+    if !s("description").is_empty() {
+        return (crate::session::one_line(s("description"), 80), false);
+    }
+    (crate::session::one_line(strip_cd(s("command")), 60), true)
+}
+
+/// `command` without a leading `cd somewhere &&`, `;` or newline.
+fn strip_cd(command: &str) -> &str {
+    if !command.starts_with("cd ") {
+        return command;
+    }
+    let mut quote = None;
+    for (i, c) in command.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ';' | '&' | '\n') => {
+                let rest = command[i..].trim_start_matches([';', '&', '\n', '\r', ' ']);
+                return if rest.is_empty() { command } else { rest };
+            }
+            _ => {}
+        }
+    }
+    command
+}
+
 fn tool_ui(
     ui: &mut Ui,
     id: &str,
@@ -690,8 +724,9 @@ fn tool_ui(
     let adj = cell_adjust(ui);
     let fmt = |font: egui::FontId, color: Color32| egui::TextFormat { extra_letter_spacing: adj, ..egui::TextFormat::simple(font, color) };
     header.append(name, 0.0, fmt(egui::FontId::new(size, egui::FontFamily::Name("bold".into())), Color32::WHITE));
-    let summary = tool_summary(name, input);
+    let (summary, is_code) = row_summary(name, input);
     let header_hl = match name {
+        _ if !is_code => None,
         "Bash" => LineHighlighter::new("bash"),
         "PowerShell" => LineHighlighter::new("powershell"),
         _ => None,
@@ -705,9 +740,6 @@ fn tool_ui(
     let mut extras: Vec<String> = Vec::new();
     if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
         extras.push("in background".into());
-    }
-    if let Some(ms) = input.get("timeout").and_then(Value::as_u64) {
-        extras.push(format!("timeout {}", fmt_secs(ms / 1000)));
     }
     if let Some(t) = started {
         let state = if waiting { "waiting for permission" } else { "running" };
@@ -763,7 +795,7 @@ fn tool_ui(
                     ui.label(RichText::new(format!("+{skipped} more tool uses")).small().color(DIM));
                 }
                 for c in &children[children.len() - shown..] {
-                    ui.add(egui::Label::new(RichText::new(format!("{}({})", c.name, tool_summary(&c.name, &c.input))).monospace().small().color(DIM)).truncate());
+                    ui.add(egui::Label::new(RichText::new(format!("{}({})", c.name, row_summary(&c.name, &c.input).0)).monospace().small().color(DIM)).truncate());
                 }
                 if result.is_none() {
                     ui.label(RichText::new(format!("{} tool uses…", children.len())).small().color(ACCENT));
@@ -2357,6 +2389,22 @@ fn table_ui(ui: &mut Ui, rows: &[Vec<String>]) {
     let bottom = border('└', '┴', '┘');
     job.append(bottom.trim_end(), 0.0, fmt(egui::FontFamily::Monospace, line_color));
     ui.add(egui::Label::new(job).extend());
+}
+
+#[cfg(test)]
+mod row_summary_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shell_rows_are_short() {
+        let (text, code) = row_summary("Bash", &json!({"command": "cd /a; ls", "description": "List files"}));
+        assert_eq!((text.as_str(), code), ("List files", false));
+        let (text, code) = row_summary("Bash", &json!({"command": format!("cd '/a; b' && {}", "x".repeat(200))}));
+        assert!(code && text.starts_with("xxx") && text.chars().count() == 60);
+        assert_eq!(strip_cd("cd /a"), "cd /a");
+        assert_eq!(strip_cd("cd /a\ncargo test"), "cargo test");
+    }
 }
 
 #[cfg(test)]
