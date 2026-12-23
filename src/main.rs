@@ -3,6 +3,8 @@
 #[macro_use]
 mod log;
 mod app;
+mod clipboard;
+mod drop;
 mod dwrite;
 mod feed;
 mod footer;
@@ -15,9 +17,10 @@ mod view;
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
+    let elevated = is_elevated();
     update::remember_launch_exe();
     log::install_panic_hook();
-    log!("start: v{} exe {} elevated {}", env!("CARGO_PKG_VERSION"), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(), is_elevated());
+    log!("start: v{} exe {} elevated {}", env!("CARGO_PKG_VERSION"), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(), elevated);
     // Started by a previous instance handing over to this (newer) build: take its place.
     let handoff = update::claim_from_args();
     update::clean_old_exe();
@@ -25,7 +28,8 @@ fn main() -> eframe::Result {
         .with_title("Claude Grid")
         .with_inner_size([1600.0, 1000.0])
         .with_min_inner_size([800.0, 500.0])
-        .with_drag_and_drop(true)
+        // Windows blocks this kind of drop into an elevated window; see `drop.rs`.
+        .with_drag_and_drop(!elevated)
         .with_decorations(false)
         .with_resizable(true);
     if let Some(w) = handoff.as_ref().and_then(|(h, _)| h.window.as_ref()) {
@@ -38,6 +42,9 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             setup_style(&cc.egui_ctx);
+            if elevated {
+                drop::accept_from_unelevated(cc);
+            }
             Ok(Box::new(app::App::new(&cc.egui_ctx, handoff)))
         }),
     );

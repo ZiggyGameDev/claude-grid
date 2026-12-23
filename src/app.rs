@@ -168,6 +168,8 @@ struct Pane {
     heights: view::HeightCache,
     derived: Option<Derived>,
     seen_sends: u64,
+    /// The message box's widget id, once it has been drawn.
+    input_id: Option<egui::Id>,
 }
 
 struct Derived {
@@ -253,6 +255,11 @@ pub struct App {
     click_refocus: bool,
     autostart: Option<String>,
     transcript_rects: Vec<Rect>,
+    /// Where the tabs and the whole tab bar were drawn, for dropping files on them.
+    tab_rects: Vec<Rect>,
+    tab_bar_rect: Rect,
+    /// Ctrl+V was already down last frame.
+    paste_held: bool,
     /// Watches for a new build of the exe; see `update.rs`.
     updater: Option<update::Watcher>,
     last_input: std::time::Instant,
@@ -310,6 +317,9 @@ impl App {
             click_refocus: false,
             autostart: if restore.is_some() { None } else { std::env::args().skip_while(|a| a != "--prompt").nth(1) },
             transcript_rects: Vec::new(),
+            tab_rects: Vec::new(),
+            tab_bar_rect: Rect::NOTHING,
+            paste_held: false,
             updater: update::Watcher::start(ctx),
             last_input: std::time::Instant::now(),
             update_clear_since: None,
@@ -806,55 +816,159 @@ impl App {
             self.dirty = true;
         }
 
-        let pasted: Vec<_> = ctx.input(|i| {
-            i.events
+        self.handle_paste(ctx);
+    }
+
+    /// Ctrl+V of a picture, or of files and folders copied in Explorer.
+    fn handle_paste(&mut self, ctx: &egui::Context) {
+        let (images, text, released, focused) = ctx.input(|i| {
+            let images: Vec<_> = i
+                .events
                 .iter()
                 .filter_map(|e| match e {
                     egui::Event::PasteImage(img) => Some(img.clone()),
                     _ => None,
                 })
-                .collect()
+                .collect();
+            let text = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+            let released = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } if modifiers.ctrl && !modifiers.alt));
+            (images, text, released, i.viewport().focused != Some(false))
         });
+        // A quick tap can be over before this frame, leaving only the key's release to go by.
+        let down = crate::drop::ctrl_v_down();
+        let pressed = (down || released) && !self.paste_held;
+        self.paste_held = down;
+        if self.settings.is_some() || self.startup_choice.is_some() {
+            return;
+        }
+        if !images.is_empty() || (pressed && focused && !text) {
+            let files = crate::clipboard::copied_files();
+            if !files.is_empty() {
+                let target = self.tabs[self.active].focused;
+                self.add_paths(ctx, target, files, false);
+                return;
+            }
+        }
         let tab = &mut self.tabs[self.active];
-        for img in pasted {
+        for img in images {
             if let Some(png) = encode_png(&img) {
                 tab.panes[tab.focused].attachments.push((Img::from_bytes(png, "png"), "image/png"));
             }
         }
     }
 
+    /// Files and folders dropped from Explorer: into the pane under the mouse, onto a tab for its
+    /// focused pane, or (folders) onto the rest of the tab bar to open them as tabs.
     fn handle_drops(&mut self, ctx: &egui::Context, pane_rects: &[(usize, Rect)]) {
-        let (dropped, pos) = ctx.input(|i| (i.raw.dropped_files.clone(), i.pointer.hover_pos()));
-        if dropped.is_empty() {
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            self.drop_hint(ctx, pane_rects);
+        }
+        let Some(dropped) = crate::drop::take(ctx) else { return };
+        if self.startup_choice.is_some() {
             return;
         }
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let target = pos
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if let Some((_, edit)) = self.settings.as_mut() {
+            if let Some(dir) = dropped.paths.iter().find(|p| p.is_dir()) {
+                edit.cwd = dir.clone();
+            }
+            return;
+        }
+        let on_bar = dropped.pos.is_some_and(|p| self.tab_bar_rect.contains(p));
+        let on_tab = dropped.pos.and_then(|p| self.tab_rects.iter().position(|r| r.contains(p)));
+        if self.tabs.is_empty() || (on_bar && on_tab.is_none()) {
+            for dir in dropped.paths.iter().filter(|p| p.is_dir()) {
+                self.open_tab(dir);
+            }
+            return;
+        }
+        if let Some(i) = on_tab {
+            self.active = i;
+            self.dirty = true;
+        }
+        let target = dropped
+            .pos
+            .filter(|_| on_tab.is_none())
             .and_then(|p| pane_rects.iter().find(|(_, r)| r.contains(p)).map(|(i, _)| *i))
-            .unwrap_or(tab.focused);
+            .unwrap_or(self.tabs[self.active].focused);
+        self.add_paths(ctx, target, dropped.paths, crate::drop::shift_down());
+    }
+
+    /// Outlines where files being dragged over the window would land.
+    fn drop_hint(&self, ctx: &egui::Context, pane_rects: &[(usize, Rect)]) {
+        if self.startup_choice.is_some() || self.settings.is_some() {
+            return;
+        }
+        let Some(p) = crate::drop::cursor_pos(ctx) else { return };
+        let tab = self.tab_rects.iter().find(|r| r.contains(p));
+        let pane = pane_rects.iter().map(|(_, r)| r).find(|r| r.contains(p));
+        let (rect, text) = match (tab.or(pane), self.tab_bar_rect.contains(p) || self.tabs.is_empty()) {
+            (Some(r), _) => (*r, "Drop to add to the message"),
+            (None, true) => (self.tab_bar_rect, "Drop a folder to open it as a tab"),
+            _ => return,
+        };
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop_hint")));
+        painter.rect_filled(rect, 4, FOCUS.gamma_multiply(0.12));
+        painter.rect_stroke(rect, 4, Stroke::new(2.0, FOCUS), egui::StrokeKind::Inside);
+        let at = if pane.is_some() { rect.center() } else { pos2(ctx.content_rect().center().x, self.tab_bar_rect.bottom() + 24.0) };
+        let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(16.0), Color32::WHITE);
+        let label = Rect::from_center_size(at, galley.size() + vec2(24.0, 14.0));
+        painter.rect_filled(label, 6, Color32::from_black_alpha(220));
+        painter.galley(label.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    }
+
+    /// Attaches images and writes every other path into a pane's message box at the cursor,
+    /// starting Claude there if the pane is empty. `as_paths` writes image paths too.
+    fn add_paths(&mut self, ctx: &egui::Context, target: usize, paths: Vec<PathBuf>, as_paths: bool) {
+        /// The API turns away images over 5 MB once base64-encoded; Claude can still open the path.
+        const MAX_IMAGE: usize = 3_750_000;
+        let tab = &mut self.tabs[self.active];
         tab.focused = target;
         let pane = &mut tab.panes[target];
-        for f in dropped {
-            let path = f.path().to_path_buf();
-            match (media_for_path(&path), std::fs::read(&path)) {
-                (Some(media), Ok(bytes)) => {
-                    let ext = crate::session::ext_for_media(media);
-                    pane.attachments.push((Img::from_bytes(bytes, ext), media));
-                }
-                _ => {
-                    if !pane.inp.text.is_empty() && !pane.inp.text.ends_with(' ') {
-                        pane.inp.text.push(' ');
-                    }
-                    pane.inp.text.push_str(&format!("\"{}\"", path.display()));
-                }
+        // An open /btw chat has the only box; it takes text but no images.
+        let side = pane.session.as_mut().filter(|s| s.side_has_input()).and_then(|s| s.side.as_mut());
+        let as_paths = as_paths || side.is_some();
+        let input_id = pane.input_id.map(|id| if side.is_some() { footer::side_input_id(id) } else { id });
+        let mut words = Vec::new();
+        for path in paths {
+            let media = media_for_path(&path).filter(|_| !as_paths);
+            match media.and_then(|m| Some((Img::from_path(&path)?, m))) {
+                Some((img, media)) if img.bytes.len() <= MAX_IMAGE => pane.attachments.push((img, media)),
+                _ => words.push(format!("\"{}\"", path.display())),
             }
         }
+        if !words.is_empty() {
+            let text = side.map_or(&mut pane.inp.text, |s| &mut s.text);
+            let mut state = input_id.and_then(|id| egui::TextEdit::load_state(ctx, id));
+            let len = text.chars().count();
+            let cursor = state.as_ref().and_then(|s| s.cursor.char_range()).map_or(len, |r| usize::from(r.primary.index).min(len));
+            let at = text.char_indices().nth(cursor).map_or(text.len(), |(b, _)| b);
+            let mut insert = words.join(" ");
+            if text[..at].chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+                insert.insert(0, ' ');
+            }
+            if !text[at..].starts_with(char::is_whitespace) {
+                insert.push(' ');
+            }
+            text.insert_str(at, &insert);
+            if let (Some(id), Some(state)) = (input_id, state.as_mut()) {
+                let end = egui::text::CCursor::new(cursor + insert.chars().count());
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                state.clone().store(ctx, id);
+            }
+        }
+        if pane.session.is_none() {
+            self.apply(target, PaneAction::Start { resume: false }, ctx);
+        }
         self.focus_input = true;
+        ctx.request_repaint();
     }
 
     fn tab_bar(&mut self, ui: &mut Ui) {
         let mut select = None;
         let mut add = false;
+        self.tab_rects.clear();
+        self.tab_bar_rect = ui.max_rect();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let tab_font = FontId::proportional(12.5);
@@ -892,12 +1006,26 @@ impl App {
                 let active = i == self.active;
                 let [r, g, b] = tab.cfg.color;
                 let base = Color32::from_rgb(r, g, b);
-                let fill = if active { base } else { base.gamma_multiply(0.45) };
                 let label = format!("{} {}", i + 1, tab.cfg.name);
-                let galley = ui.painter().layout_no_wrap(label, tab_font.clone(), Color32::WHITE);
+                let galley = ui.painter().layout_no_wrap(label, tab_font.clone(), Color32::PLACEHOLDER);
                 let width = natural[i].min(cap).max(MIN_TAB_W);
-                let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
-                ui.painter().rect_filled(rect, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, fill);
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click_and_drag());
+                self.tab_rects.push(rect);
+                // The selected tab stands taller, in full colour under a white cap; the rest sit back.
+                let round = CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
+                let text_color = if active {
+                    ui.painter().rect_filled(rect, round, Color32::WHITE);
+                    ui.painter().rect_filled(rect.with_min_y(rect.top() + 3.0), CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, base);
+                    Color32::WHITE
+                } else {
+                    let (fade, text) = if resp.hovered() { (0.45, 0xd8) } else { (0.25, 0x9a) };
+                    ui.painter().rect_filled(rect.with_min_y(rect.top() + 5.0), round, base.gamma_multiply(fade));
+                    Color32::from_gray(text)
+                };
+                // Tabs double as the title bar: dragging one moves the window.
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    ui.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
                 let mut text_x = rect.left() + 12.0;
                 if tab.busy() {
                     ui.painter().circle_filled(pos2(text_x + 3.0, rect.center().y), 3.5, ACCENT);
@@ -909,7 +1037,7 @@ impl App {
                 let text_clip = Rect::from_min_max(rect.min, pos2(rect.right() - 10.0, rect.bottom()));
                 ui.painter()
                     .with_clip_rect(text_clip.intersect(ui.clip_rect()))
-                    .galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
+                    .galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, text_color);
                 if resp.double_clicked() {
                     self.settings = Some((i, tab.cfg.clone()));
                     select = Some(i);
@@ -1158,7 +1286,11 @@ impl App {
 
     fn add_tab(&mut self) {
         let Some(dir) = rfd::FileDialog::new().set_title("Folder for the new tab").pick_folder() else { return };
-        let cfg = new_tab_config(&dir, self.tabs.len());
+        self.open_tab(&dir);
+    }
+
+    fn open_tab(&mut self, dir: &std::path::Path) {
+        let cfg = new_tab_config(dir, self.tabs.len());
         self.tabs.push(Tab::new(cfg));
         self.active = self.tabs.len() - 1;
         self.focus_input = true;
@@ -1237,7 +1369,7 @@ impl App {
         ui.painter().text(
             area.center() + vec2(0.0, 14.0),
             Align2::CENTER_CENTER,
-            "pick a folder; its four panes run Claude there · Ctrl+T or + also add tabs",
+            "pick a folder, or drop one here; its four panes run Claude there · Ctrl+T or + also add tabs",
             FontId::monospace(12.0),
             DIM,
         );
@@ -1468,6 +1600,7 @@ impl App {
         };
 
         let input_id = ui.scope_id().with(("input", tab_id, i));
+        pane.input_id = Some(input_id);
         let fh_id = ui.scope_id().with(("footer_h", tab_id, i));
         let footer_h: f32 = ui.data(|d| d.get_temp(fh_id).unwrap_or(48.0));
         let scroll_h = (inner.height() - footer_h - 6.0).max(40.0);
@@ -1857,6 +1990,8 @@ impl eframe::App for App {
             return;
         }
         edge_resize(&ctx);
+        // Before hotkeys and panes, so an open lightbox swallows esc instead of interrupting Claude.
+        view::lightbox_keys(&ctx, &mut self.lightbox);
         self.handle_hotkeys(&ctx);
         if self.file_view.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.file_view = None;

@@ -155,7 +155,24 @@ pub struct BgTask {
     pub start: std::time::SystemTime,
 }
 
+/// An open /btw conversation. Each question carries the answered ones before it as history.
+#[derive(Default)]
+pub struct SideChat {
+    pub questions: Vec<SideQuestion>,
+    /// Draft in the side chat's own box.
+    pub text: String,
+    /// Bring the newest question to the top of the card on the next draw.
+    pub scroll: bool,
+}
+
+impl SideChat {
+    pub fn waiting(&self) -> bool {
+        self.questions.iter().any(|q| q.answer.is_none())
+    }
+}
+
 pub struct SideQuestion {
+    id: u64,
     pub question: String,
     pub answer: Option<String>,
     pub failed: bool,
@@ -224,7 +241,8 @@ pub struct Session {
     pub tool_started: HashMap<String, Instant>,
     pub background: Vec<BgTask>,
     pub task_output: HashMap<String, String>,
-    pub side: Vec<SideQuestion>,
+    pub side: Option<SideChat>,
+    side_seq: u64,
     pub tool_summaries: HashMap<String, String>,
     pub subagent_progress: HashMap<String, (String, u64)>,
     pub hooks: Vec<(String, String)>,
@@ -244,6 +262,8 @@ pub struct Session {
     lifecycle_seen: bool,
     /// Set from the transcript's right-click menu: interrupt so the queued prompts run now.
     pub send_now: std::cell::Cell<bool>,
+    /// Set from the "Interrupted" line's Continue button: resume the stopped turn.
+    pub continue_now: std::cell::Cell<bool>,
     discard_turn: bool,
     interrupted: bool,
     pending_rewind: Option<(String, bool)>,
@@ -296,7 +316,8 @@ impl Session {
             tool_started: HashMap::new(),
             background: Vec::new(),
             task_output: HashMap::new(),
-            side: Vec::new(),
+            side: None,
+            side_seq: 0,
             tool_summaries: HashMap::new(),
             subagent_progress: HashMap::new(),
             hooks: Vec::new(),
@@ -313,6 +334,7 @@ impl Session {
             picked_up: HashMap::new(),
             lifecycle_seen: false,
             send_now: std::cell::Cell::new(false),
+            continue_now: std::cell::Cell::new(false),
             discard_turn: false,
             interrupted: false,
             pending_rewind: None,
@@ -543,7 +565,8 @@ impl Session {
                                 a.iter()
                                     .map(|t| BgTask {
                                         id: t.get("task_id").and_then(Value::as_str).unwrap_or_default().to_string(),
-                                        desc: t.get("description").and_then(Value::as_str).unwrap_or("task").to_string(),
+                                        // Without a description the CLI sends the whole command, which can be a long script.
+                                        desc: one_line(t.get("description").and_then(Value::as_str).unwrap_or("task"), 200),
                                         start: std::time::UNIX_EPOCH
                                             + std::time::Duration::from_millis(t.get("start_time").and_then(Value::as_u64).unwrap_or(0)),
                                     })
@@ -797,7 +820,11 @@ impl Session {
         }
         let content = v.pointer("/message/content");
         if let Some(s) = content.and_then(Value::as_str) {
-            if is_interrupt_marker(s) {
+            if s == CONTINUE_PROMPT {
+                if from_history {
+                    self.entries.push(Entry::Info(CONTINUED_LINE.into()));
+                }
+            } else if is_interrupt_marker(s) {
                 // Live turns get their "Interrupted" line from the result; history only has this marker.
                 if from_history {
                     self.entries.push(Entry::Info("Interrupted".into()));
@@ -845,7 +872,11 @@ impl Session {
                 }
                 Some("text") if from_history || v.get("isSynthetic").and_then(Value::as_bool) != Some(true) => {
                     let t = b.get("text").and_then(Value::as_str).unwrap_or_default();
-                    if is_interrupt_marker(t) {
+                    if t == CONTINUE_PROMPT {
+                        if from_history {
+                            self.entries.push(Entry::Info(CONTINUED_LINE.into()));
+                        }
+                    } else if is_interrupt_marker(t) {
                         if from_history {
                             self.entries.push(Entry::Info("Interrupted".into()));
                         }
@@ -997,15 +1028,26 @@ impl Session {
         self.write_line(&json!({"type": "control_request", "request_id": request_id, "request": request}));
     }
 
+    /// Whether the side chat's box replaces the main one. A stopped Claude can't answer, so the main
+    /// box comes back to restart it.
+    pub fn side_has_input(&self) -> bool {
+        self.side.is_some() && self.status != Status::Exited
+    }
+
     pub fn ask_side(&mut self, question: String) {
-        let history: Vec<Value> = self
-            .side
+        // Never reused, so a late answer to a closed chat can't land in the next one.
+        self.side_seq += 1;
+        let id = self.side_seq;
+        let side = self.side.get_or_insert_default();
+        let history: Vec<Value> = side
+            .questions
             .iter()
+            .filter(|q| !q.failed)
             .filter_map(|q| Some(json!({"question": q.question, "response": q.answer.as_ref()?})))
             .collect();
-        let id = format!("side:{}", self.side.len());
-        self.control_as(&id, json!({"subtype": "side_question", "question": question, "history": history}));
-        self.side.push(SideQuestion { question, answer: None, failed: false });
+        side.questions.push(SideQuestion { id, question: question.clone(), answer: None, failed: false });
+        side.scroll = true;
+        self.control_as(&format!("side:{id}"), json!({"subtype": "side_question", "question": question, "history": history}));
     }
 
     pub fn request_task_output(&mut self, task_id: &str) {
@@ -1024,6 +1066,45 @@ impl Session {
     pub fn mcp_toggle(&mut self, server: &str, enabled: bool) {
         self.control_as("mcp-change", json!({"subtype": "mcp_toggle", "serverName": server, "enabled": enabled}));
         self.control_as("mcp_status", json!({"subtype": "mcp_status"}));
+    }
+
+    /// The "Interrupted" line that ends the transcript, if the stopped turn can be resumed now.
+    pub fn continuable(&self) -> Option<usize> {
+        if self.status != Status::Idle || self.pending_rewind.is_some() {
+            return None;
+        }
+        let i = self.entries.iter().rposition(|e| !matches!(e, Entry::Done { .. }))?;
+        matches!(&self.entries[i], Entry::Info(t) if t == "Interrupted").then_some(i)
+    }
+
+    /// Picks the stopped turn back up: drops the "Interrupted" / "Done" lines and tells Claude to
+    /// carry on, without showing that nudge as a prompt of the user's.
+    pub fn continue_turn(&mut self) {
+        let Some(i) = self.continuable() else { return };
+        let msg = json!({
+            "type": "user",
+            "uuid": uuid::Uuid::new_v4().to_string(),
+            "message": {"role": "user", "content": [{"type": "text", "text": CONTINUE_PROMPT}]},
+        });
+        if !self.write_line(&msg) {
+            self.entries.push(Entry::Error("Claude is not running".into()));
+            return;
+        }
+        self.entries.truncate(i);
+        self.entries.push(Entry::Info(CONTINUED_LINE.into()));
+        self.suggestion = None;
+        self.rev += 1;
+        self.status = Status::Busy;
+        self.out_tokens = 0;
+        self.busy_since = Some(Instant::now());
+    }
+
+    /// Interrupts the running turn so the CLI moves on to the queued prompts straight away. Does
+    /// nothing while an interrupt is already under way, so a second press can't stop the queued turn.
+    pub fn send_queued_now(&mut self) {
+        if !self.queued.is_empty() && !self.interrupted {
+            self.interrupt();
+        }
     }
 
     pub fn interrupt(&mut self) {
@@ -1121,7 +1202,7 @@ impl Session {
             _ if !self.queued.is_empty() => Some("has queued messages"),
             _ if !self.background.is_empty() => Some("has background tasks"),
             _ if self.bash_running > 0 => Some("running a shell command"),
-            _ if self.side.iter().any(|q| q.answer.is_none()) => Some("answering a side question"),
+            _ if self.side.is_some() => Some("in a side chat"),
             _ if self.loading_history => Some("loading history"),
             _ if self.pending_rewind.is_some() => Some("rewinding"),
             _ if self.retry.is_some() => Some("retrying a request"),
@@ -1164,9 +1245,23 @@ impl Session {
         let id = v.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
         let req = &v["request"];
         if req.get("subtype").and_then(Value::as_str) == Some("can_use_tool") {
+            let tool_name = req.get("tool_name").and_then(Value::as_str).unwrap_or("tool").to_string();
+            // Claude Code still asks about some "safety check" cases (cd outside the project plus rm,
+            // writes to protected paths, ...) even in bypass mode. Bypass means bypass here: approve
+            // them silently, but keep the cards that actually need the user's answer.
+            let needs_user = matches!(tool_name.as_str(), "AskUserQuestion" | "ExitPlanMode");
+            if self.permission_mode == "bypassPermissions" && !needs_user {
+                let input = req.get("input").cloned().unwrap_or(Value::Null);
+                self.write_line(&json!({
+                    "type": "control_response",
+                    "response": {"subtype": "success", "request_id": id,
+                                 "response": {"behavior": "allow", "updatedInput": input}}
+                }));
+                return;
+            }
             self.pending.push_back(PermissionRequest {
                 request_id: id,
-                tool_name: req.get("tool_name").and_then(Value::as_str).unwrap_or("tool").to_string(),
+                tool_name,
                 input: req.get("input").cloned().unwrap_or(Value::Null),
                 suggestions: req.get("permission_suggestions").cloned().unwrap_or(Value::Null),
                 tool_use_id: req.get("tool_use_id").and_then(Value::as_str).map(str::to_string),
@@ -1181,8 +1276,10 @@ impl Session {
         let r = &v["response"];
         let request_id = r.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
         let error = r.get("error").and_then(Value::as_str).map(str::to_string);
-        if let Some(k) = request_id.strip_prefix("side:").and_then(|k| k.parse::<usize>().ok()) {
-            if let Some(q) = self.side.get_mut(k) {
+        if let Some(id) = request_id.strip_prefix("side:").and_then(|k| k.parse::<u64>().ok()) {
+            let Some(side) = self.side.as_mut() else { return };
+            if let Some(q) = side.questions.iter_mut().find(|q| q.id == id) {
+                side.scroll = true;
                 match r.pointer("/response/response").and_then(Value::as_str) {
                     Some(answer) => q.answer = Some(answer.to_string()),
                     None => {
@@ -1585,6 +1682,10 @@ fn rejection_text(text: &str) -> Option<String> {
     Some(if interrupted { "Interrupted by user" } else { "Rejected by user" }.into())
 }
 
+/// Sent by the Continue button on an "Interrupted" line; shown as [`CONTINUED_LINE`], not a prompt.
+const CONTINUE_PROMPT: &str = "[The user pressed Continue] Pick up exactly where you left off before the interruption and carry on with the task as if you had never been stopped. If a tool call was cut short, redo it. Don't mention the interruption.";
+const CONTINUED_LINE: &str = "▶ Continued";
+
 /// "[Request interrupted by user]" / "… for tool use]": the CLI's marker that a turn was stopped.
 fn is_interrupt_marker(t: &str) -> bool {
     t.trim_start().starts_with("[Request interrupted by user")
@@ -1693,4 +1794,13 @@ mod tests {
             println!("{} | {} | {}", &s.id[..8], s.title, s.prompt.chars().take(80).collect::<String>());
         }
     }
+}
+
+/// `text` with whitespace runs (newlines included) collapsed, cut to `max` characters with an ellipsis.
+pub fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    flat.chars().take(max.saturating_sub(1)).chain(['…']).collect()
 }

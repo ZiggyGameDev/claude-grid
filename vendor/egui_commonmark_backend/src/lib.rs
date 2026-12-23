@@ -6,6 +6,8 @@
 pub mod alerts;
 #[doc(hidden)]
 pub mod elements;
+#[cfg(feature = "better_syntax_highlighting")]
+pub mod highlight;
 #[doc(hidden)]
 pub mod misc;
 #[doc(hidden)]

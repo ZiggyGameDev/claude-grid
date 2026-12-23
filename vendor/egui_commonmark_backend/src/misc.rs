@@ -593,7 +593,10 @@ impl CodeBlock {
                 Self::pre_syntax_highlighting(cache, options, ui);
 
                 let mut layout = |ui: &Ui, string: &dyn TextBuffer, wrap_width: f32| {
-                    let mut job = if let Some(lang) = &self.lang {
+                    let lang = self.lang.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
+                    #[cfg(feature = "better_syntax_highlighting")]
+                    let lang = lang.or_else(|| crate::highlight::detect_lang(string.as_str()).map(str::to_owned));
+                    let mut job = if let Some(lang) = &lang {
                         self.syntax_highlighting(cache, options, lang, ui, string.as_str())
                     } else {
                         plain_highlighting(ui, string.as_str())
@@ -718,9 +721,18 @@ impl CodeBlock {
         ui: &Ui,
         text: &str,
     ) -> egui::text::LayoutJob {
+        let token = crate::highlight::normalize(extension);
+        let extension = token.as_str();
+        // A tag syntect has no syntax for (toml, dockerfile, swift…) falls back to guessing from
+        // the code; tags that mean "not code" stay plain.
+        let plain_tag = matches!(extension, "text" | "txt" | "plaintext" | "plain" | "output" | "log" | "none" | "nohighlight");
         let syntax = cache
             .ps
             .find_syntax_by_token(extension)
+            .or_else(|| {
+                let guess = crate::highlight::detect_lang(text).filter(|_| !plain_tag)?;
+                cache.ps.find_syntax_by_token(&crate::highlight::normalize(guess))
+            })
             .unwrap_or_else(|| cache.ps.find_syntax_plain_text());
 
         let mut job = egui::text::LayoutJob::default();

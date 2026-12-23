@@ -21,9 +21,11 @@ const LOCAL_COMMANDS: [(&str, &str); 15] = [
     ("verbose", "Toggle full tool output (Ctrl+O)"),
     ("help", "Show keyboard shortcuts"),
     ("rewind", "Pick a prompt to rewind to; optionally restore the files too"),
-    ("btw", "Ask a side question without interrupting Claude"),
+    ("btw", "Open a side chat without interrupting Claude"),
     ("tasks", "Background tasks: live output, stop"),
 ];
+
+const PURPLE: Color32 = Color32::from_rgb(0xaf, 0x87, 0xff);
 
 const COLOR_NAMES: [&str; 9] = ["red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan", "default"];
 const MCP_ACTIONS: [(&str, &str); 3] = [("reconnect", "Reconnect a server"), ("enable", "Turn a server on"), ("disable", "Turn a server off")];
@@ -235,17 +237,25 @@ pub fn footer(ui: &mut Ui, f: FooterCtx) -> Option<FooterAction> {
     let FooterCtx { inp, attachments, session, md, focused, focus_request, input_id } = f;
     let action = body(ui, inp, attachments, session, md, focused, focus_request, input_id);
     if session.send_now.take() {
-        // Interrupting ends the turn; the CLI then runs the queued prompts straight away.
-        session.interrupt();
+        session.send_queued_now();
+    }
+    if session.continue_now.take() {
+        session.continue_turn();
     }
     if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        // Overlays close first, so esc on a /btw card (usually asked while Claude works) doesn't interrupt.
+        // Overlays close first, so esc in a /btw chat (usually open while Claude works) doesn't interrupt.
         if inp.help || inp.model_picker || inp.tasks_panel {
             inp.help = false;
             inp.model_picker = false;
             inp.tasks_panel = false;
-        } else if !session.side.is_empty() {
-            session.side.clear();
+        } else if let Some(side) = session.side.as_mut() {
+            if side.text.is_empty() {
+                session.side = None;
+                *focus_request = true;
+                ui.ctx().request_repaint();
+            } else {
+                side.text.clear();
+            }
         } else if session.status == Status::Busy {
             session.interrupt();
         } else if !inp.text.is_empty() {
@@ -417,45 +427,124 @@ fn tasks_panel(ui: &mut Ui, inp: &mut InputState, session: &mut Session) {
     }
 }
 
-fn side_cards(ui: &mut Ui, session: &mut Session, md: &mut CommonMarkCache) {
-    let mut remove = None;
-    for (k, q) in session.side.iter().enumerate() {
-        Frame::new()
-            .fill(Color32::from_gray(0x16))
-            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xaf, 0x87, 0xff)))
-            .inner_margin(Margin::same(8))
-            .corner_radius(4)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(RichText::new(format!("btw · {}", q.question)).small().color(Color32::from_rgb(0xaf, 0x87, 0xff))).truncate());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("✕").on_hover_text("Dismiss (esc)").clicked() {
-                            remove = Some(k);
-                        }
-                    });
+/// The /btw box has its own id so its cursor and undo history stay apart from the main draft's.
+pub fn side_input_id(input_id: egui::Id) -> egui::Id {
+    input_id.with("btw")
+}
+
+fn side_chat(ui: &mut Ui, session: &mut Session, md: &mut CommonMarkCache, focused: bool, focus_request: &mut bool, input_id: egui::Id, has_attachments: bool) {
+    let has_input = session.side_has_input();
+    let Some(side) = session.side.as_mut() else { return };
+    let waiting = side.waiting();
+    let mut close = false;
+    let mut submit = false;
+    Frame::new()
+        .fill(Color32::from_gray(0x16))
+        .stroke(egui::Stroke::new(1.0, PURPLE))
+        .inner_margin(Margin::same(8))
+        .corner_radius(4)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("btw · side chat, Claude's main work carries on").small().color(PURPLE));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.small_button("✕").on_hover_text("Close the side chat (esc)").clicked();
                 });
-                match &q.answer {
-                    None => {
-                        ui.label(RichText::new("thinking…").small().color(DIM));
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            });
+            let scroll = std::mem::take(&mut side.scroll);
+            let max_h = (ui.ctx().content_rect().height() * 0.3).min(280.0);
+            // The footer's rect is last frame's height; the minimum lets the chat grow past it at once.
+            egui::ScrollArea::vertical().id_salt(("side", input_id)).max_height(max_h).min_scrolled_height(max_h).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let last = side.questions.len().saturating_sub(1);
+                for (k, q) in side.questions.iter().enumerate() {
+                    let r = ui.add(egui::Label::new(RichText::new(format!("❯ {}", q.question)).monospace().color(PURPLE)).wrap());
+                    if scroll && k == last {
+                        r.scroll_to_me(Some(egui::Align::TOP));
                     }
-                    Some(a) if q.failed => {
-                        ui.label(RichText::new(a).small().color(crate::view::RED));
+                    match &q.answer {
+                        None if !has_input => {
+                            ui.label(RichText::new("Claude stopped before answering").small().color(RED));
+                        }
+                        None => {
+                            ui.label(RichText::new("thinking…").small().color(DIM));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                        Some(a) if q.failed => {
+                            ui.label(RichText::new(a).small().color(RED));
+                        }
+                        Some(a) => {
+                            ui.push_id(("side", q.question.as_str(), k), |ui| CommonMarkViewer::new().show(ui, md, a));
+                        }
                     }
-                    Some(a) => {
-                        ui.push_id(("side", k), |ui| {
-                            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                                CommonMarkViewer::new().show(ui, md, a);
-                            });
-                        });
-                    }
+                    ui.add_space(4.0);
                 }
             });
+            if !has_input {
+                return;
+            }
+            if has_attachments {
+                ui.label(RichText::new("Side chats can't take images; attached ones wait for the main box").small().color(DIM));
+            }
+            let id = side_input_id(input_id);
+            if ui.memory(|m| m.has_focus(id)) {
+                ui.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Tab);
+                    if i.consume_key(Modifiers::CTRL, Key::J) {
+                        side.text.push('\n');
+                    }
+                    submit = !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter);
+                });
+            }
+            let hint = match (waiting, side.questions.is_empty()) {
+                (true, _) => "❯ waiting for the answer…  (esc closes)",
+                (_, true) => "❯ ask a side question…  (esc closes)",
+                _ => "❯ follow up…  (esc closes)",
+            };
+            input_box(ui, &mut side.text, id, hint.to_string(), Color32::from_gray(0xe8), if focused { PURPLE } else { Color32::from_gray(0x2a) });
+            if focused && *focus_request {
+                ui.memory_mut(|m| m.request_focus(id));
+                *focus_request = false;
+            }
+        });
+    if close {
+        session.side = None;
+        *focus_request = true;
+        ui.ctx().request_repaint();
+    } else if submit && !waiting {
+        // While an answer is pending the draft stays put: a follow-up needs that answer as history.
+        let text = side.text.trim();
+        let question = text.strip_prefix("/btw ").unwrap_or(text).trim().to_string();
+        if !question.is_empty() {
+            side.text.clear();
+            session.ask_side(question);
+            ui.ctx().request_repaint();
+        }
     }
-    if let Some(k) = remove {
-        session.side.remove(k);
-    }
+}
+
+fn input_box(ui: &mut Ui, text: &mut String, id: egui::Id, hint: String, text_color: Color32, border: Color32) {
+    let edit = egui::TextEdit::multiline(text)
+        .id(id)
+        .hint_text(hint)
+        .desired_rows(1)
+        .desired_width(f32::INFINITY)
+        // Keep Tab (so focus doesn't move to a pane button) and Escape: egui drops focus on a bare
+        // Escape otherwise, but here Escape clears the text / interrupts, and the box should stay
+        // ready for typing.
+        .event_filter(egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: true, escape: true })
+        .text_color(text_color)
+        .frame(
+            Frame::new()
+                .fill(Color32::from_gray(0x14))
+                .stroke(egui::Stroke::new(1.0, border))
+                .inner_margin(Margin::same(7))
+                .corner_radius(4),
+        )
+        .font(egui::TextStyle::Monospace);
+    egui::ScrollArea::vertical().id_salt(("inputscroll", id)).max_height(180.0).show(ui, |ui| {
+        ui.add(edit);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -485,20 +574,33 @@ fn body(
     }
     if inp.rewind_picker {
         rewind_picker(ui, inp, session, input_id);
+        // The box wasn't drawn while the panel was up, so it lost focus; hand it back on close.
+        if !inp.rewind_picker {
+            *focus_request = true;
+            ui.ctx().request_repaint();
+        }
         return None;
     }
     if inp.rewind_confirm {
         rewind_confirm(ui, inp, session, input_id, focused);
+        if !inp.rewind_confirm {
+            *focus_request = true;
+            ui.ctx().request_repaint();
+        }
         return None;
     }
     if inp.tasks_panel {
         tasks_panel(ui, inp, session);
     }
-    if !session.side.is_empty() {
-        side_cards(ui, session, md);
-    }
     if inp.help {
         help_panel(ui);
+    }
+    if session.side.is_some() {
+        let only_box = session.side_has_input();
+        side_chat(ui, session, md, focused, focus_request, input_id, !attachments.is_empty());
+        if only_box {
+            return None;
+        }
     }
 
     let has_focus = ui.memory(|m| m.has_focus(input_id));
@@ -512,6 +614,7 @@ fn body(
     }
 
     let mut submit = false;
+    let mut fresh_enter = false;
     let mut cursor_to_end = false;
     let offer = session.suggestion.as_deref().filter(|_| inp.text.is_empty() && attachments.is_empty() && session.status == Status::Idle);
     if has_focus {
@@ -565,6 +668,8 @@ fn body(
             if i.consume_key(Modifiers::CTRL, Key::J) {
                 inp.text.push('\n');
             }
+            // A held Enter repeats; only a new press may count as "send the queued message now".
+            fresh_enter = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, .. }));
             submit = i.consume_key(Modifiers::NONE, Key::Enter);
         });
     }
@@ -605,6 +710,7 @@ fn body(
     let border = if bash_mode { BASH } else if focused { Color32::from_gray(0x55) } else { Color32::from_gray(0x2a) };
     let hint = match (session.status, offer) {
         (Status::Exited, _) => "❯ Claude stopped: type a message or press Enter to start it again".to_string(),
+        (Status::Busy, _) if session.queued_count() > 0 => "❯ press Enter to send your queued message now, or type another…".to_string(),
         (Status::Busy, _) => "❯ queue a message…".to_string(),
         (_, Some(text)) => format!("❯ {text}  (tab to use)"),
         _ => "❯ message Claude…  (/ commands · @ files · ! shell · ? shortcuts)".to_string(),
@@ -612,24 +718,7 @@ fn body(
     if cursor_to_end {
         move_cursor_to_end(ui, input_id, &inp.text);
     }
-    let edit = egui::TextEdit::multiline(&mut inp.text)
-        .id(input_id)
-        .hint_text(hint)
-        .desired_rows(1)
-        .desired_width(f32::INFINITY)
-        .lock_focus(true)
-        .text_color(if bash_mode { BASH } else { Color32::from_gray(0xe8) })
-        .frame(
-            Frame::new()
-                .fill(Color32::from_gray(0x14))
-                .stroke(egui::Stroke::new(1.0, border))
-                .inner_margin(Margin::same(7))
-                .corner_radius(4),
-        )
-        .font(egui::TextStyle::Monospace);
-    egui::ScrollArea::vertical().id_salt(("inputscroll", input_id)).max_height(180.0).show(ui, |ui| {
-        ui.add(edit);
-    });
+    input_box(ui, &mut inp.text, input_id, hint, if bash_mode { BASH } else { Color32::from_gray(0xe8) }, border);
     if focused && *focus_request {
         ui.memory_mut(|m| m.request_focus(input_id));
         *focus_request = false;
@@ -654,6 +743,9 @@ fn body(
     }
     let text = inp.text.trim().to_string();
     if text.is_empty() && attachments.is_empty() {
+        if fresh_enter {
+            session.send_queued_now();
+        }
         return action;
     }
     if !text.is_empty() {
@@ -679,8 +771,16 @@ fn body(
                 inp.rewind_picker = true;
                 inp.rewind_sel = 0;
             }
-            "btw" if !arg.is_empty() => session.ask_side(arg.to_string()),
-            "btw" => {}
+            "btw" if session.status == Status::Exited => session.info("Claude is stopped; start it again to use /btw".into()),
+            "btw" => {
+                if arg.is_empty() {
+                    session.side.get_or_insert_default();
+                } else {
+                    session.ask_side(arg.to_string());
+                }
+                *focus_request = true;
+                ui.ctx().request_repaint();
+            }
             "tasks" | "bashes" => inp.tasks_panel = true,
             "mcp" if !arg.is_empty() => {
                 let (op, server) = arg.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
@@ -843,7 +943,7 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
                 if queued > 0 {
                     ui.label(RichText::new(format!("({} · ↓ {tokens} tokens)", crate::view::fmt_secs(secs))).small().color(DIM));
                     let s = if queued == 1 { "" } else { "s" };
-                    ui.label(RichText::new(format!("⏳ {queued} message{s} not seen yet · esc or right-click it to send now")).small().color(ACCENT));
+                    ui.label(RichText::new(format!("⏳ {queued} message{s} not seen yet · enter to send now")).small().color(ACCENT));
                 } else {
                     ui.label(RichText::new(format!("({} · ↓ {tokens} tokens · esc to interrupt)", crate::view::fmt_secs(secs))).small().color(DIM));
                 }
@@ -866,7 +966,7 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
             let secs = first.start.elapsed().map(|d| d.as_secs()).unwrap_or(0);
             let more = if session.background.len() > 1 { format!(" +{} more", session.background.len() - 1) } else { String::new() };
             let r = ui
-                .add(egui::Label::new(RichText::new(format!("⧉ {} · {}{more}", first.desc, crate::view::fmt_secs(secs))).small().color(Color32::from_rgb(0x8f, 0xb8, 0xff))).sense(Sense::click()))
+                .add(egui::Label::new(RichText::new(format!("⧉ {} · {}{more}", crate::session::one_line(&first.desc, 60), crate::view::fmt_secs(secs))).small().color(Color32::from_rgb(0x8f, 0xb8, 0xff))).sense(Sense::click()))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(format!("{}\n\nClick for live output (/tasks)", session.background.iter().map(|t| t.desc.as_str()).collect::<Vec<_>>().join("\n")));
             if r.clicked() {
@@ -897,9 +997,9 @@ fn status_line(ui: &mut Ui, session: &Session, inp: &mut InputState) {
 fn help_panel(ui: &mut Ui) {
     let rows = [
         ("Enter / Shift+Enter, Ctrl+J", "send / newline"),
-        ("Esc", "stop Claude; close panels and side answers; clear the box; rewind the last prompt into it (asks first)"),
+        ("Esc", "stop Claude; close panels and the side chat; clear the box; rewind the last prompt into it (asks first)"),
         ("/rewind", "pick any earlier prompt; ctrl+enter also restores files"),
-        ("/btw <question>", "side question that doesn't interrupt Claude"),
+        ("/btw [question]", "side chat that doesn't interrupt Claude; keep asking until you close it with esc"),
         ("/tasks", "background tasks with live output"),
         ("Shift+Tab", "cycle permission mode"),
         ("Alt+P", "switch model"),
@@ -914,7 +1014,8 @@ fn help_panel(ui: &mut Ui) {
         ("Up / Down", "message history"),
         ("/  @  !", "commands, file mention, shell command"),
         ("/resume", "pick a past conversation"),
-        ("Ctrl+V / drop", "attach image"),
+        ("Drop or Ctrl+V files, folders", "put their paths in the box; images are attached (hold Shift while dropping for the path)"),
+        ("Drop a folder on the tab bar", "open it as a new tab"),
     ];
     Frame::new().fill(Color32::from_gray(0x18)).inner_margin(Margin::same(6)).corner_radius(4).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1239,7 +1340,8 @@ fn tool_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut 
     card_frame(ui, &title, |ui| {
         egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| match tool.as_str() {
             "Bash" | "PowerShell" => {
-                CommonMarkViewer::new().show(ui, md, &format!("```\n{}\n```", input.get("command").and_then(Value::as_str).unwrap_or_default()));
+                let fence = if tool == "PowerShell" { "powershell" } else { "bash" };
+                CommonMarkViewer::new().show(ui, md, &format!("```{fence}\n{}\n```", input.get("command").and_then(Value::as_str).unwrap_or_default()));
                 if let Some(d) = input.get("description").and_then(Value::as_str) {
                     ui.label(RichText::new(d).small().color(DIM));
                 }
@@ -1250,7 +1352,8 @@ fn tool_card(ui: &mut Ui, inp: &mut InputState, session: &mut Session, md: &mut 
                     .or_else(|| input.get("content"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                CommonMarkViewer::new().show(ui, md, &format!("```\n{}\n```", body.chars().take(4000).collect::<String>()));
+                let lang = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(Value::as_str).and_then(egui_commonmark_backend::highlight::lang_for_path);
+                CommonMarkViewer::new().show(ui, md, &format!("```{}\n{}\n```", lang.unwrap_or_default(), body.chars().take(4000).collect::<String>()));
             }
             _ => {
                 CommonMarkViewer::new().show(ui, md, &format!("```json\n{}\n```", serde_json::to_string_pretty(&input).unwrap_or_default()));

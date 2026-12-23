@@ -1,5 +1,6 @@
 use crate::session::{Entry, Img, Session, Status, SubStep, ToolResult};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Ui, Vec2};
+use egui_commonmark_backend::highlight::{LineHighlighter, detect_output_lang, lang_for_path};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use serde_json::Value;
 use std::path::Path;
@@ -22,11 +23,19 @@ pub struct Lightbox {
     scroll: bool,
     /// Plays the current item when it's a video.
     player: Option<crate::video::VideoPlayer>,
+    /// Space was pressed: play/pause the video once it's drawn.
+    toggle_play: bool,
+    /// Image magnification over fit-to-window (1.0), and its offset from centre in points.
+    zoom: f32,
+    pan: Vec2,
+    max_zoom: f32,
 }
+
+const ZOOM_STEP: f32 = 1.25;
 
 impl Lightbox {
     fn new(img: Img) -> Self {
-        Self { items: vec![img], index: 0, gathered: false, scroll: true, player: None }
+        Self { items: vec![img], index: 0, gathered: false, scroll: true, player: None, toggle_play: false, zoom: 1.0, pan: Vec2::ZERO, max_zoom: 1.0 }
     }
 
     /// Fills in every openable item from the session, keeping the opened one selected.
@@ -47,11 +56,27 @@ impl Lightbox {
 
     fn go(&mut self, delta: isize) {
         let n = self.items.len() as isize;
-        let k = (self.index as isize + delta).clamp(0, n - 1) as usize;
+        self.select((self.index as isize + delta).clamp(0, n - 1) as usize);
+    }
+
+    fn select(&mut self, k: usize) {
         if k != self.index {
             self.index = k;
             self.scroll = true;
+            self.reset_zoom();
         }
+    }
+
+    fn reset_zoom(&mut self) {
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+    }
+
+    /// Zooms while keeping the point `at` (relative to the view's centre) in place.
+    fn zoom_by(&mut self, factor: f32, at: Vec2) {
+        let zoom = (self.zoom * factor).clamp(1.0, self.max_zoom);
+        self.pan = at - (at - self.pan) * (zoom / self.zoom);
+        self.zoom = zoom;
     }
 }
 
@@ -342,8 +367,12 @@ pub fn transcript(
         let row = heights.layout[k];
         let members = &session.entries[row.start..row.end];
         let mut sig = members.iter().fold(row.end as u64, |acc, e| acc.rotate_left(7) ^ entry_signature(e));
+        // The Continue button on a trailing "Interrupted" line changes the row's height.
+        if session.continuable() == Some(row.start) {
+            sig ^= 0x5bd1_e995;
+        }
         if row.group {
-            let open = ui.data(|d| d.get_temp::<bool>(ui.make_persistent_id(("lookup_group", row.start))).unwrap_or(false));
+            let open =ui.data(|d| d.get_temp::<bool>(ui.make_persistent_id(("lookup_group", row.start))).unwrap_or(false));
             sig ^= 0x9e37_79b9 * (1 + open as u64);
         }
         let cached = heights.rows[row.start].filter(|(s, _)| *s == sig).map(|(_, h)| h);
@@ -432,16 +461,14 @@ pub fn sticky_prompt(ui: &mut Ui, area: egui::Rect, session: &Session, entry: us
 
 const PICKED_UP_FLASH_SECS: f32 = 4.0;
 
-/// A prompt bubble. One Claude hasn't read yet (queued behind the running turn) is drawn dimmed
-/// with a dashed-looking accent outline and a badge, and right-clicking it offers to send it now;
-/// once Claude picks it up the badge briefly turns into a green "picked up".
+/// A prompt bubble. One Claude hasn't read yet (queued behind the running turn) gets an accent
+/// outline, and right-clicking it offers to send it now; once Claude picks it up the outline
+/// turns green and fades out.
 fn user_ui(ui: &mut Ui, text: &str, images: &[Img], lightbox: &mut Option<Lightbox>, session: &Session, index: Option<usize>) {
     let queued = index.is_some_and(|i| session.is_queued_entry(i));
     let picked = index.and_then(|i| session.picked_up_entry(i)).map(|d| d.as_secs_f32()).filter(|s| *s < PICKED_UP_FLASH_SECS);
-    let text_color = if queued { Color32::from_gray(0x9a) } else { Color32::from_gray(0xe8) };
     let out = Frame::new()
-        .fill(if queued { Color32::from_gray(0x22) } else { USER_BG })
-        .stroke(if queued { egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.8)) } else { egui::Stroke::NONE })
+        .fill(USER_BG)
         .inner_margin(Margin::symmetric(8, 6))
         .corner_radius(CornerRadius::same(4))
         .show(ui, |ui| {
@@ -454,22 +481,19 @@ fn user_ui(ui: &mut Ui, text: &str, images: &[Img], lightbox: &mut Option<Lightb
                 }
                 if !text.is_empty() {
                     let adj = cell_adjust(ui);
-                    ui.add(egui::Label::new(RichText::new(text).color(text_color).extra_letter_spacing(adj).line_height(Some(19.0))).wrap());
+                    if text.contains("```") {
+                        ui.add(egui::Label::new(prompt_job(ui, text, adj)).wrap());
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(text).color(Color32::from_gray(0xe8)).extra_letter_spacing(adj).line_height(Some(19.0))).wrap());
+                    }
                 }
             });
             bg
         });
     let rect = out.response.rect;
-    let badge = |label: &str, color: Color32| {
-        let font = egui::FontId::monospace(11.0);
-        let galley = ui.painter().layout_no_wrap(label.to_string(), font, Color32::BLACK);
-        let size = galley.size() + egui::vec2(10.0, 4.0);
-        let r = egui::Rect::from_min_size(egui::pos2(rect.right() - size.x - 6.0, rect.top() - size.y / 2.0), size);
-        ui.painter().rect_filled(r, 3, color);
-        ui.painter().galley(r.min + egui::vec2(5.0, 2.0), galley, Color32::BLACK);
-    };
+    let outline = |color: Color32| ui.painter().rect_stroke(rect, 4, egui::Stroke::new(1.5, color), egui::StrokeKind::Outside);
     if queued {
-        badge("QUEUED · not seen yet", ACCENT);
+        outline(ACCENT);
         let menu = |ui: &mut Ui| {
             if ui.button("⚡ Send now (interrupts Claude)").clicked() {
                 session.send_now.set(true);
@@ -477,10 +501,10 @@ fn user_ui(ui: &mut Ui, text: &str, images: &[Img], lightbox: &mut Option<Lightb
             }
         };
         if let Some(bg) = out.inner {
-            bg.on_hover_text("Claude hasn't read this yet; it runs after the current step.\nRight-click (or esc) to send it now.").context_menu(menu);
+            bg.on_hover_text("Queued: Claude hasn't read this yet; it runs after the current step.\nPress Enter in the empty prompt box (or right-click here) to send it now.").context_menu(menu);
         }
     } else if let Some(age) = picked {
-        badge("✓ picked up", GREEN.gamma_multiply(1.0 - (age / PICKED_UP_FLASH_SECS).powi(3)));
+        outline(GREEN.gamma_multiply(1.0 - (age / PICKED_UP_FLASH_SECS).powi(3)));
         ui.ctx().request_repaint();
     }
 }
@@ -532,14 +556,26 @@ fn entry_ui(ui: &mut Ui, entry: &Entry, md: &mut CommonMarkCache, lightbox: &mut
                         ui.data_mut(|d| d.insert_temp(open_id, !open));
                     }
                     if open && !output.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(clip(output, 20_000)).monospace().small().color(DIM)).wrap());
+                        let lang = shell_output_lang(command, output);
+                        output_label(ui, &clip(output, 20_000), lang.as_deref(), DIM);
                     }
                 },
                 |_, _| {},
             );
         }
         Entry::Info(t) => {
-            ui.label(RichText::new(t).italics().color(DIM).small());
+            let resumable = session.continuable().and_then(|i| session.entries.get(i)).is_some_and(|e| std::ptr::eq(e, entry));
+            if resumable {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t).italics().color(DIM).small());
+                    let b = ui.small_button(RichText::new("▶ Continue").color(ACCENT));
+                    if b.on_hover_text("Pick up where Claude left off, as if it had never been stopped").clicked() {
+                        session.continue_now.set(true);
+                    }
+                });
+            } else {
+                ui.label(RichText::new(t).italics().color(DIM).small());
+            }
         }
         Entry::Error(t) => {
             ui.label(RichText::new(t).color(RED).monospace().small());
@@ -654,7 +690,17 @@ fn tool_ui(
     let adj = cell_adjust(ui);
     let fmt = |font: egui::FontId, color: Color32| egui::TextFormat { extra_letter_spacing: adj, ..egui::TextFormat::simple(font, color) };
     header.append(name, 0.0, fmt(egui::FontId::new(size, egui::FontFamily::Name("bold".into())), Color32::WHITE));
-    header.append(&format!("({}) {arrow}", tool_summary(name, input)), 0.0, fmt(egui::FontId::monospace(size), Color32::from_gray(0xcc)));
+    let summary = tool_summary(name, input);
+    let header_hl = match name {
+        "Bash" => LineHighlighter::new("bash"),
+        "PowerShell" => LineHighlighter::new("powershell"),
+        _ => None,
+    };
+    let summary_fmt = fmt(egui::FontId::monospace(size), Color32::from_gray(0xcc));
+    header.append("(", 0.0, summary_fmt.clone());
+    let mut header_hl = header_hl;
+    append_code(&mut header, header_hl.as_mut(), &summary, &summary_fmt);
+    header.append(&format!(") {arrow}"), 0.0, summary_fmt);
     let small = egui::FontId::monospace(size * 0.85);
     let mut extras: Vec<String> = Vec::new();
     if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
@@ -736,7 +782,14 @@ fn tool_ui(
                 ui.label(RichText::new(result_summary(name, r)).monospace().small().color(DIM));
                 if open {
                     egui::ScrollArea::vertical().id_salt((id, "full")).max_height(400.0).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(clip(&r.text, 60_000)).monospace().small()).wrap());
+                        if name == "Read" {
+                            let lang = input.get("file_path").and_then(Value::as_str).and_then(lang_for_path);
+                            read_ui(ui, &clip(&r.text, 60_000), lang.as_deref());
+                        } else if name == "Grep" {
+                            grep_ui(ui, &clip(&r.text, 60_000), input);
+                        } else {
+                            ui.add(egui::Label::new(RichText::new(clip(&r.text, 60_000)).monospace().small()).wrap());
+                        }
                     });
                 }
             });
@@ -747,9 +800,22 @@ fn tool_ui(
         let lines: Vec<&str> = r.text.lines().collect();
         let preview: String = lines.iter().take(4).copied().collect::<Vec<_>>().join("\n");
         let color = if r.is_error { RED } else { DIM };
+        // Output that is a file's contents, a diff or JSON gets coloured; errors and logs stay plain.
+        let lang = if r.is_error {
+            None
+        } else if shell {
+            shell_output_lang(input.get("command").and_then(Value::as_str).unwrap_or_default(), &r.text)
+        } else {
+            detect_output_lang(&r.text).map(str::to_string)
+        };
+        let lang = lang.as_deref();
         glyph_row(ui, "⎿", |ui| {
             let body = if full { clip(&r.text, 60_000) } else { clip(&preview, 600) };
-            ui.add(egui::Label::new(RichText::new(body).monospace().small().color(color)).wrap());
+            if full && matches!(name, "Agent" | "Task") && !r.is_error {
+                CommonMarkViewer::new().show(ui, md, &body);
+            } else {
+                output_label(ui, &body, lang, color);
+            }
             for url in find_urls(&r.text).into_iter().take(4) {
                 ctrl_link(ui, &url, &url);
             }
@@ -758,7 +824,12 @@ fn tool_ui(
                     .id_salt((id, "full"))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(clip(&r.text, 60_000)).monospace().small()).wrap());
+                            // Subagent reports are markdown, so their code blocks get coloured too.
+                            if matches!(name, "Agent" | "Task") && !r.is_error {
+                                CommonMarkViewer::new().show(ui, md, &clip(&r.text, 60_000));
+                            } else {
+                                output_label(ui, &clip(&r.text, 60_000), lang, Color32::from_gray(0xd0));
+                            }
                         });
                     });
             }
@@ -803,6 +874,8 @@ fn edit_ui(ui: &mut Ui, id: &str, name: &str, input: &Value, result: Option<&Too
         }
     }
     let meta = result.map(|r| &r.meta).unwrap_or(&Value::Null);
+    let lang = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(Value::as_str).and_then(lang_for_path);
+    let lang = lang.as_deref();
     let hunks = meta.get("structuredPatch").and_then(Value::as_array).filter(|h| !h.is_empty());
     if let Some(hunks) = hunks {
         let lines = || hunks.iter().filter_map(|h| h.get("lines").and_then(Value::as_array)).flatten().filter_map(Value::as_str);
@@ -815,7 +888,7 @@ fn edit_ui(ui: &mut Ui, id: &str, name: &str, input: &Value, result: Option<&Too
         };
         glyph_row(ui, "⎿", |ui| {
             ui.label(RichText::new(summary).monospace().small().color(DIM));
-            diff_ui(ui, hunks, open);
+            diff_ui(ui, hunks, open, lang);
         });
         return;
     }
@@ -826,35 +899,35 @@ fn edit_ui(ui: &mut Ui, id: &str, name: &str, input: &Value, result: Option<&Too
             let total = content.lines().count();
             glyph_row(ui, "⎿", |ui| {
                 ui.label(RichText::new(format!("Wrote {}", plural(total, "line", "lines"))).monospace().small().color(DIM));
-                numbered_ui(ui, content, if open { usize::MAX } else { WRITE_PREVIEW_LINES });
+                numbered_ui(ui, content, if open { usize::MAX } else { WRITE_PREVIEW_LINES }, lang);
             });
         }
         "Edit" => {
             glyph_row(ui, "⎿", |ui| {
-                diff_block(ui, s("old_string"), RED, "-");
-                diff_block(ui, s("new_string"), GREEN, "+");
+                diff_block(ui, s("old_string"), RED, "-", lang);
+                diff_block(ui, s("new_string"), GREEN, "+", lang);
             });
         }
         "MultiEdit" => {
             glyph_row(ui, "⎿", |ui| {
                 for (k, e) in input.get("edits").and_then(Value::as_array).into_iter().flatten().enumerate() {
                     ui.push_id((id, k), |ui| {
-                        diff_block(ui, e.get("old_string").and_then(Value::as_str).unwrap_or_default(), RED, "-");
-                        diff_block(ui, e.get("new_string").and_then(Value::as_str).unwrap_or_default(), GREEN, "+");
+                        diff_block(ui, e.get("old_string").and_then(Value::as_str).unwrap_or_default(), RED, "-", lang);
+                        diff_block(ui, e.get("new_string").and_then(Value::as_str).unwrap_or_default(), GREEN, "+", lang);
                     });
                 }
             });
         }
         _ => {
             if open {
-                code(ui, s("new_source"), md);
+                code(ui, s("new_source"), None, md);
             }
         }
     }
 }
 
 /// Unified-diff hunks with old/new line numbers, like the terminal UI's edit view.
-fn diff_ui(ui: &mut Ui, hunks: &[Value], open: bool) {
+fn diff_ui(ui: &mut Ui, hunks: &[Value], open: bool, lang: Option<&str>) {
     let max_line = hunks
         .iter()
         .map(|h| {
@@ -870,6 +943,9 @@ fn diff_ui(ui: &mut Ui, hunks: &[Value], open: bool) {
     let mut job = egui::text::LayoutJob::default();
     let mut shown = 0;
     let mut total = 0;
+    // Old and new sides parse separately so a removed line's open string can't bleed into the added ones.
+    let mut hl_old = lang.and_then(LineHighlighter::new);
+    let mut hl_new = lang.and_then(LineHighlighter::new);
     for (k, h) in hunks.iter().enumerate() {
         let mut old = h.get("oldStart").and_then(Value::as_u64).unwrap_or(1);
         let mut new = h.get("newStart").and_then(Value::as_u64).unwrap_or(1);
@@ -902,7 +978,20 @@ fn diff_ui(ui: &mut Ui, hunks: &[Value], open: bool) {
             shown += 1;
             job.append(&format!("{nl}{num:>width$} "), 0.0, egui::TextFormat::simple(font.clone(), DIM));
             let sign = if sign.is_empty() { " " } else { sign };
-            job.append(&format!("{sign} {body}"), 0.0, egui::TextFormat { background: bg, ..egui::TextFormat::simple(font.clone(), color) });
+            let fmt = egui::TextFormat { background: bg, ..egui::TextFormat::simple(font.clone(), color) };
+            job.append(&format!("{sign} "), 0.0, fmt.clone());
+            let hl = match sign {
+                "-" => hl_old.as_mut(),
+                "+" => hl_new.as_mut(),
+                _ => {
+                    // Context lines belong to both sides; keep both parsers in step.
+                    if let Some(h) = hl_old.as_mut() {
+                        h.line(body);
+                    }
+                    hl_new.as_mut()
+                }
+            };
+            append_code(&mut job, hl, body, &fmt);
         }
     }
     ui.add(egui::Label::new(job).wrap());
@@ -912,14 +1001,254 @@ fn diff_ui(ui: &mut Ui, hunks: &[Value], open: bool) {
 }
 
 /// File content with line numbers, cut to `limit` lines.
-fn numbered_ui(ui: &mut Ui, content: &str, limit: usize) {
+fn numbered_ui(ui: &mut Ui, content: &str, limit: usize, lang: Option<&str>) {
     let total = content.lines().count();
     let width = total.to_string().len();
-    let body: String = content.lines().take(limit).enumerate().map(|(k, l)| format!("{:>width$}  {l}\n", k + 1)).collect();
-    ui.add(egui::Label::new(RichText::new(body.trim_end()).monospace().small().color(Color32::from_gray(0xb0))).wrap());
+    let size = ui.style().text_styles[&egui::TextStyle::Monospace].size * 0.85;
+    let font = egui::FontId::monospace(size);
+    let gutter = egui::TextFormat::simple(font.clone(), DIM);
+    let text = egui::TextFormat::simple(font, Color32::from_gray(0xb0));
+    let mut hl = highlighter(lang, content);
+    let mut job = egui::text::LayoutJob::default();
+    for (k, l) in content.lines().take(limit).enumerate() {
+        let nl = if k == 0 { "" } else { "\n" };
+        job.append(&format!("{nl}{:>width$}  ", k + 1), 0.0, gutter.clone());
+        append_code(&mut job, hl.as_mut(), l, &text);
+    }
+    ui.add(egui::Label::new(job).wrap());
     if total > limit {
         ui.label(RichText::new(format!("… +{} lines (click the call to show all)", total - limit)).small().color(DIM));
     }
+}
+
+/// A highlighter for `lang`, or one guessed from the text when no language is known.
+fn highlighter(lang: Option<&str>, text: &str) -> Option<LineHighlighter> {
+    match lang {
+        Some(l) => LineHighlighter::new(l),
+        None => LineHighlighter::detect(text),
+    }
+}
+
+/// Appends one line of code to `job`, syntax-coloured when there's a highlighter.
+fn append_code(job: &mut egui::text::LayoutJob, hl: Option<&mut LineHighlighter>, line: &str, fmt: &egui::TextFormat) {
+    match hl {
+        Some(h) => {
+            for (r, color, italics) in h.line(line) {
+                job.append(&line[r], 0.0, egui::TextFormat { color, italics, ..fmt.clone() });
+            }
+        }
+        None => job.append(line, 0.0, fmt.clone()),
+    }
+}
+
+/// Command or tool output: syntax-coloured when it's code in `lang`, else the usual plain text.
+/// Colouring big outputs every frame is costly, so finished jobs are cached by content.
+/// A `lang` of "grep" or "grep:<lang>" (from a shell grep/rg) colours each match line by its file.
+fn output_label(ui: &mut Ui, text: &str, lang: Option<&str>, color: Color32) {
+    if let Some(rest) = lang.and_then(|l| l.strip_prefix("grep")) {
+        let default = rest.strip_prefix(':').filter(|l| !l.is_empty()).map(str::to_string);
+        return grep_lines_ui(ui, text, default);
+    }
+    let Some(lang) = lang else {
+        ui.add(egui::Label::new(RichText::new(text).monospace().small().color(color)).wrap());
+        return;
+    };
+    let size = ui.style().text_styles[&egui::TextStyle::Monospace].size * 0.85;
+    let job = cached_job((text, lang, size.to_bits()), || {
+        let fmt = egui::TextFormat::simple(egui::FontId::monospace(size), Color32::from_gray(0xd0));
+        let mut hl = LineHighlighter::new(lang);
+        let mut job = egui::text::LayoutJob::default();
+        for (k, l) in text.lines().enumerate() {
+            if k > 0 {
+                job.append("\n", 0.0, fmt.clone());
+            }
+            append_code(&mut job, hl.as_mut(), l, &fmt);
+        }
+        job
+    });
+    ui.add(egui::Label::new(job).wrap());
+}
+
+fn cached_job(key: impl std::hash::Hash, build: impl FnOnce() -> egui::text::LayoutJob) -> egui::text::LayoutJob {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    thread_local! {
+        static JOBS: RefCell<HashMap<u64, egui::text::LayoutJob>> = RefCell::new(HashMap::new());
+    }
+    let key = BuildHasherDefault::<DefaultHasher>::default().hash_one(key);
+    if let Some(job) = JOBS.with(|j| j.borrow().get(&key).cloned()) {
+        return job;
+    }
+    let job = build();
+    JOBS.with(|j| {
+        let mut j = j.borrow_mut();
+        if j.len() > 400 {
+            j.clear();
+        }
+        j.insert(key, job.clone());
+    });
+    job
+}
+
+/// The language of a shell command's output when the command prints a file (cat, head, sed -n,
+/// Get-Content, git show rev:path) or a diff; otherwise a strict guess from the output itself.
+fn shell_output_lang(command: &str, output: &str) -> Option<String> {
+    let mut rest = command.to_string();
+    for sep in ["&&", "||", ";", "\n"] {
+        rest = rest.replace(sep, "|");
+    }
+    let mut found = None;
+    for segment in rest.split('|').map(str::trim) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let Some(first) = words.first() else { continue };
+        let first = first.to_ascii_lowercase();
+        let first = first.rsplit(['/', '\\']).next().unwrap_or_default().trim_end_matches(".exe");
+        let path_lang = || words[1..].iter().rev().map(|w| w.trim_matches(['"', '\'', ','])).find_map(lang_for_path);
+        let sub = words.get(1).map(|w| w.to_ascii_lowercase());
+        match first {
+            // Search hits ("path:12:code", "12:code"): each line coloured for its file.
+            "grep" | "rg" | "egrep" | "fgrep" | "git" if first != "git" || sub.as_deref() == Some("grep") => {
+                let skip = if first == "git" { 2 } else { 1 };
+                let lang = words[skip..].iter().rev().filter(|w| !w.starts_with('-')).map(|w| w.trim_matches(['"', '\'', ','])).find_map(lang_for_path);
+                found = Some(format!("grep:{}", lang.unwrap_or_default()));
+            }
+            c if READ_CMDS.contains(&c) || matches!(c, "sed" | "nl" | "awk") => {
+                if let Some(l) = path_lang() {
+                    found = Some(l);
+                }
+            }
+            "git" if sub.as_deref() == Some("show") && words.iter().any(|w| w.contains(':')) => found = path_lang().or(found),
+            "git" if matches!(sub.as_deref(), Some("diff" | "show" | "format-patch")) || sub.as_deref() == Some("log") && words.contains(&"-p") => {
+                found = Some("diff".into())
+            }
+            "diff" => found = Some("diff".into()),
+            _ => {}
+        }
+    }
+    found.or_else(|| detect_output_lang(output).map(str::to_string))
+}
+
+/// Grep content output ("path:12:code", "12:code" or "path-12-code" context lines), each line
+/// coloured for its file's language.
+fn grep_ui(ui: &mut Ui, text: &str, input: &Value) {
+    let default_lang = input
+        .get("path")
+        .and_then(Value::as_str)
+        .and_then(lang_for_path)
+        .or_else(|| input.get("type").and_then(Value::as_str).map(str::to_string))
+        .or_else(|| input.get("glob").and_then(Value::as_str).and_then(lang_for_path));
+    grep_lines_ui(ui, text, default_lang);
+}
+
+/// Search hits, each line coloured for its own file's language, or `default_lang` when the line
+/// has no path (a single-file search).
+fn grep_lines_ui(ui: &mut Ui, text: &str, default_lang: Option<String>) {
+    let size = ui.style().text_styles[&egui::TextStyle::Monospace].size * 0.85;
+    let job = cached_job((text, "grep", &default_lang, size.to_bits()), || {
+        let font = egui::FontId::monospace(size);
+        let gutter = egui::TextFormat::simple(font.clone(), DIM);
+        let plain = egui::TextFormat::simple(font, Color32::from_gray(0xd0));
+        let mut cache: std::collections::HashMap<String, Option<LineHighlighter>> = Default::default();
+        let mut job = egui::text::LayoutJob::default();
+        for (k, l) in text.lines().enumerate() {
+            if k > 0 {
+                job.append("\n", 0.0, plain.clone());
+            }
+            // Find "<path><sep><digits><sep>" or a leading "<digits><sep>".
+            let split = (|| {
+                let bytes = l.as_bytes();
+                for (i, &b) in bytes.iter().enumerate() {
+                    if (b == b':' || b == b'-') && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() && !(i == 1 && b == b':') {
+                        let digits = bytes[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                        let end = i + 1 + digits;
+                        if end < bytes.len() && (bytes[end] == b':' || bytes[end] == b'-') {
+                            return Some((&l[..i], end + 1));
+                        }
+                    }
+                }
+                let digits = bytes.iter().take_while(|c| c.is_ascii_digit()).count();
+                (digits > 0 && digits < bytes.len() && matches!(bytes[digits], b':' | b'-')).then_some(("", digits + 1))
+            })();
+            match split {
+                Some((path, at)) => {
+                    let lang = if path.is_empty() { default_lang.clone() } else { lang_for_path(path).or_else(|| default_lang.clone()) };
+                    job.append(&l[..at], 0.0, gutter.clone());
+                    let hl = lang.and_then(|lang| cache.entry(lang.clone()).or_insert_with(|| LineHighlighter::new(&lang)).as_mut());
+                    append_code(&mut job, hl, &l[at..], &plain);
+                }
+                // No line number (grep without -n on one file): still code in that file's language.
+                None if l != "--" && default_lang.is_some() => {
+                    let lang = default_lang.clone().unwrap_or_default();
+                    let hl = cache.entry(lang.clone()).or_insert_with(|| LineHighlighter::new(&lang)).as_mut();
+                    append_code(&mut job, hl, l, &plain);
+                }
+                None => job.append(l, 0.0, plain.clone()),
+            }
+        }
+        job
+    });
+    ui.add(egui::Label::new(job).wrap());
+}
+
+/// A prompt with fenced code blocks: prose as usual, the blocks coloured.
+fn prompt_job(ui: &Ui, text: &str, adj: f32) -> egui::text::LayoutJob {
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let prose = egui::TextFormat { extra_letter_spacing: adj, line_height: Some(19.0), ..egui::TextFormat::simple(body, Color32::from_gray(0xe8)) };
+    let code = egui::TextFormat { line_height: Some(19.0), ..egui::TextFormat::simple(egui::TextStyle::Monospace.resolve(ui.style()), Color32::from_gray(0xd0)) };
+    let mut job = egui::text::LayoutJob::default();
+    let mut in_code: Option<Option<LineHighlighter>> = None;
+    let lines: Vec<&str> = text.lines().collect();
+    for (k, l) in lines.iter().enumerate() {
+        let nl = if k + 1 < lines.len() { "\n" } else { "" };
+        if let Some(tag) = l.trim_start().strip_prefix("```") {
+            match in_code {
+                Some(_) => in_code = None,
+                None => {
+                    // Untagged: guess from the block's own lines.
+                    let block: String = lines[k + 1..].iter().take_while(|b| !b.trim_start().starts_with("```")).map(|b| format!("{b}\n")).collect();
+                    in_code = Some(highlighter(Some(tag).filter(|t| !t.trim().is_empty()), &block));
+                }
+            }
+            job.append(&format!("{l}{nl}"), 0.0, egui::TextFormat { color: DIM, ..code.clone() });
+            continue;
+        }
+        match in_code.as_mut() {
+            Some(hl) => {
+                append_code(&mut job, hl.as_mut(), l, &code);
+                job.append(nl, 0.0, code.clone());
+            }
+            None => job.append(&format!("{l}{nl}"), 0.0, prose.clone()),
+        }
+    }
+    job
+}
+
+/// A Read result ("   12\tcode" or "12→code" per line), highlighted for the file's language.
+fn read_ui(ui: &mut Ui, text: &str, lang: Option<&str>) {
+    let size = ui.style().text_styles[&egui::TextStyle::Monospace].size * 0.85;
+    let font = egui::FontId::monospace(size);
+    let gutter = egui::TextFormat::simple(font.clone(), DIM);
+    let plain = egui::TextFormat::simple(font, Color32::from_gray(0xd0));
+    let mut hl = lang.and_then(LineHighlighter::new);
+    let mut job = egui::text::LayoutJob::default();
+    for (k, l) in text.lines().enumerate() {
+        if k > 0 {
+            job.append("\n", 0.0, plain.clone());
+        }
+        let digits = l.trim_start().chars().take_while(char::is_ascii_digit).count();
+        let lead = l.len() - l.trim_start().len();
+        let rest = &l[lead + digits..];
+        let sep = if rest.starts_with('\t') { 1 } else if rest.starts_with('→') { '→'.len_utf8() } else { 0 };
+        if digits > 0 && sep > 0 {
+            let split = lead + digits + sep;
+            job.append(&format!("{}  ", &l[..lead + digits]), 0.0, gutter.clone());
+            append_code(&mut job, hl.as_mut(), &l[split..], &plain);
+        } else {
+            job.append(l, 0.0, plain.clone());
+        }
+    }
+    ui.add(egui::Label::new(job).wrap());
 }
 
 fn todo_ui(ui: &mut Ui, input: &Value, color: Color32) {
@@ -1082,32 +1411,51 @@ fn linkify(text: &str, cwd: &std::path::Path) -> String {
 fn tool_input_ui(ui: &mut Ui, name: &str, input: &Value, md: &mut CommonMarkCache) {
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default();
     match name {
-        "Bash" | "PowerShell" => code(ui, s("command"), md),
+        "Bash" => code(ui, s("command"), Some("bash"), md),
+        "PowerShell" => code(ui, s("command"), Some("powershell"), md),
         "Edit" => {
-            diff_block(ui, s("old_string"), RED, "-");
-            diff_block(ui, s("new_string"), GREEN, "+");
+            let lang = lang_for_path(s("file_path"));
+            diff_block(ui, s("old_string"), RED, "-", lang.as_deref());
+            diff_block(ui, s("new_string"), GREEN, "+", lang.as_deref());
         }
-        "Write" => code(ui, s("content"), md),
-        _ => code(ui, &serde_json::to_string_pretty(input).unwrap_or_default(), md),
+        "Write" => code(ui, s("content"), lang_for_path(s("file_path")).as_deref(), md),
+        _ => code(ui, &serde_json::to_string_pretty(input).unwrap_or_default(), Some("json"), md),
     }
 }
 
-fn code(ui: &mut Ui, text: &str, md: &mut CommonMarkCache) {
+/// A code block; with no language the markdown renderer guesses one from the text.
+fn code(ui: &mut Ui, text: &str, lang: Option<&str>, md: &mut CommonMarkCache) {
     let text = clip(text, 20_000);
-    CommonMarkViewer::new().show(ui, md, &format!("```\n{text}\n```"));
+    // A fence longer than any backtick run inside, so code containing ``` can't end the block early.
+    let mut run = 0;
+    let mut longest = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    CommonMarkViewer::new().show(ui, md, &format!("{fence}{}\n{text}\n{fence}", lang.unwrap_or_default()));
 }
 
-fn diff_block(ui: &mut Ui, text: &str, color: Color32, sign: &str) {
+fn diff_block(ui: &mut Ui, text: &str, color: Color32, sign: &str, lang: Option<&str>) {
     if text.is_empty() {
         return;
     }
-    let body: String = clip(text, 20_000).lines().map(|l| format!("{sign} {l}\n")).collect();
+    let text = clip(text, 20_000);
+    let size = ui.style().text_styles[&egui::TextStyle::Monospace].size * 0.85;
+    let fmt = egui::TextFormat::simple(egui::FontId::monospace(size), color);
+    let mut hl = highlighter(lang, &text);
+    let mut job = egui::text::LayoutJob::default();
+    for (k, l) in text.trim_end().lines().enumerate() {
+        job.append(&format!("{}{sign} ", if k == 0 { "" } else { "\n" }), 0.0, fmt.clone());
+        append_code(&mut job, hl.as_mut(), l, &fmt);
+    }
     Frame::new()
         .fill(color.gamma_multiply(0.12))
         .inner_margin(Margin::same(4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(body.trim_end()).monospace().small().color(color)).wrap());
+            ui.add(egui::Label::new(job).wrap());
         });
 }
 
@@ -1155,8 +1503,83 @@ pub fn play_badge(ui: &Ui, resp: &egui::Response, img: &Img) {
     ));
 }
 
-/// Click handling shared by every thumbnail: opens the lightbox, which plays videos in place.
+/// A video thumbnail playing in the transcript, muted and looping like a gif.
+struct InlineVideo {
+    player: crate::video::VideoPlayer,
+    /// Paused by a click; stays paused until clicked again.
+    user_paused: bool,
+    /// Last pass it was on screen; players not drawn for a pass are dropped.
+    seen: u64,
+}
+
+thread_local! {
+    static INLINE_VIDEOS: std::cell::RefCell<std::collections::HashMap<egui::Id, InlineVideo>> = Default::default();
+}
+
+/// Drops inline players whose thumbnail wasn't on screen last pass (scrolled away, tab switched).
+fn sweep_inline_videos(ctx: &egui::Context) {
+    let now = ctx.cumulative_pass_nr();
+    INLINE_VIDEOS.with_borrow_mut(|m| m.retain(|_, v| v.seen + 1 >= now));
+}
+
+/// Plays a video thumbnail in place while it's on screen. Returns false if it can't be played inline.
+fn inline_video(ui: &Ui, r: &egui::Response, img: &Img, path: &Path, lightbox_open: bool) -> bool {
+    if !ui.is_rect_visible(r.rect) {
+        return true;
+    }
+    let ctx = ui.ctx();
+    let now = ctx.cumulative_pass_nr();
+    INLINE_VIDEOS.with_borrow_mut(|m| {
+        if !m.contains_key(&r.id) {
+            let Some(player) = crate::video::VideoPlayer::open(ctx, path) else { return false };
+            player.set_muted(true);
+            m.insert(r.id, InlineVideo { player, user_paused: false, seen: now });
+        }
+        let v = m.get_mut(&r.id).expect("just inserted");
+        if v.player.failed() {
+            return false;
+        }
+        v.seen = now;
+        if r.clicked() {
+            v.user_paused = !v.user_paused;
+        }
+        if r.double_clicked() {
+            // The double click's first click already toggled; undo that.
+            v.user_paused = !v.user_paused;
+        }
+        // Hold still while the lightbox is up so it isn't competing with the big player.
+        v.player.set_playing(!v.user_paused && !lightbox_open);
+        if let Some(tex) = v.player.frame(ctx) {
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            let painter = ui.painter().with_clip_rect(r.rect);
+            painter.rect_filled(r.rect, 4, Color32::BLACK);
+            let fit = image_fit(tex.resolution_vec2(), r.rect);
+            painter.image(tex.id(), fit, uv, Color32::WHITE);
+        }
+        if v.user_paused {
+            play_badge(ui, r, img);
+        }
+        true
+    })
+}
+
+/// The largest rect with `size`'s aspect ratio centred inside `area`.
+fn image_fit(size: Vec2, area: egui::Rect) -> egui::Rect {
+    let scale = (area.width() / size.x.max(1.0)).min(area.height() / size.y.max(1.0));
+    egui::Rect::from_center_size(area.center(), size * scale)
+}
+
+/// Click handling shared by every thumbnail. Images open the lightbox; videos autoplay in place,
+/// click to pause, double-click to open the lightbox.
 fn activate(ui: &Ui, r: egui::Response, img: &Img, lightbox: &mut Option<Lightbox>) {
+    let inline = img.video.as_deref().is_some_and(|path| inline_video(ui, &r, img, path, lightbox.is_some()));
+    if inline {
+        let r = r.on_hover_text("Click to pause · double-click to enlarge").on_hover_cursor(egui::CursorIcon::PointingHand);
+        if r.double_clicked() {
+            *lightbox = Some(Lightbox::new(img.clone()));
+        }
+        return;
+    }
     play_badge(ui, &r, img);
     let r = match &img.video {
         Some(path) => r.on_hover_text(format!("Play {}", path.display())).on_hover_cursor(egui::CursorIcon::PointingHand),
@@ -1171,7 +1594,12 @@ fn activate(ui: &Ui, r: egui::Response, img: &Img, lightbox: &mut Option<Lightbo
 /// (pasteable into Explorer, Discord, etc.), or reveal it in Explorer.
 pub fn image_menu(resp: &egui::Response, img: &Img) {
     resp.context_menu(|ui| {
-        if img.video.is_none() && ui.button("Copy image").clicked() {
+        if img.video.is_none() && crate::clipboard::is_gif(&img.bytes) {
+            if ui.button("Copy GIF").on_hover_text("Keeps the animation when pasted into chats, Explorer, etc.").clicked() {
+                copy_gif(img);
+                ui.close();
+            }
+        } else if img.video.is_none() && ui.button("Copy image").clicked() {
             copy_image(img);
             ui.close();
         }
@@ -1205,13 +1633,26 @@ pub fn image_menu(resp: &egui::Response, img: &Img) {
 
 /// For images that only exist in memory: writes them to a temp file and copies that file.
 fn copy_bytes_as_file(img: &Img) {
+    if let Some(path) = temp_copy(img) {
+        copy_file(&path);
+    }
+}
+
+/// Writes an in-memory image to a temp file so it can go on the clipboard as a file.
+fn temp_copy(img: &Img) -> Option<std::path::PathBuf> {
     let ext = img.uri.rsplit('.').next().unwrap_or("png");
     let dir = std::env::temp_dir().join("claude-grid-clipboard");
     let name = img.uri.trim_start_matches("bytes://").split('-').next().unwrap_or("image").to_string();
     let path = dir.join(format!("image-{name}.{ext}"));
-    if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, &img.bytes[..]).is_ok() {
-        copy_file(&path);
-    }
+    (std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, &img.bytes[..]).is_ok()).then_some(path)
+}
+
+/// Copies an animated GIF so pasting keeps the animation, off the UI thread.
+fn copy_gif(img: &Img) {
+    let path = img.path.clone().filter(|p| p.is_file()).or_else(|| temp_copy(img));
+    let Some(path) = path else { return };
+    let bytes = img.bytes.clone();
+    std::thread::spawn(move || crate::clipboard::copy_gif(&path, &bytes));
 }
 
 /// Puts the file on the clipboard as a file drop, like Ctrl+C in Explorer.
@@ -1261,20 +1702,51 @@ fn file_thumb(ui: &mut Ui, path: &Path, img: &Img, lightbox: &mut Option<Lightbo
     });
 }
 
-pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<Lightbox>) {
+/// Runs before anything else reads the keyboard: while the lightbox is open it takes every key
+/// (esc closes it, arrows page, space plays/pauses, +/-/0 zoom), so none reach the panes behind it, where
+/// esc would interrupt Claude and typing would land in the prompt box.
+pub fn lightbox_keys(ctx: &egui::Context, lightbox: &mut Option<Lightbox>) {
     let Some(lb) = lightbox.as_mut() else { return };
-    let (prev, next) = ctx.input_mut(|i| {
-        let prev = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) | i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
-        let next = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) | i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
-        (prev, next)
+    let (esc, prev, next, space, zoom_in, zoom_out, fit) = ctx.input_mut(|i| {
+        let none = egui::Modifiers::NONE;
+        let esc = i.consume_key(none, egui::Key::Escape);
+        let prev = i.consume_key(none, egui::Key::ArrowLeft) | i.consume_key(none, egui::Key::ArrowUp);
+        let next = i.consume_key(none, egui::Key::ArrowRight) | i.consume_key(none, egui::Key::ArrowDown);
+        let space = i.consume_key(none, egui::Key::Space);
+        let zoom_in = i.consume_key(none, egui::Key::Plus) | i.consume_key(none, egui::Key::Equals);
+        let zoom_out = i.consume_key(none, egui::Key::Minus);
+        let fit = i.consume_key(none, egui::Key::Num0);
+        i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)));
+        (esc, prev, next, space, zoom_in, zoom_out, fit)
     });
+    if esc {
+        *lightbox = None;
+        return;
+    }
     lb.go(next as isize - prev as isize);
-    match lb.items[lb.index].video.clone() {
+    lb.toggle_play |= space;
+    if zoom_in {
+        lb.zoom_by(ZOOM_STEP, Vec2::ZERO);
+    }
+    if zoom_out {
+        lb.zoom_by(1.0 / ZOOM_STEP, Vec2::ZERO);
+    }
+    if fit {
+        lb.reset_zoom();
+    }
+}
+
+pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<Lightbox>) {
+    sweep_inline_videos(ctx);
+    let Some(lb) = lightbox.as_mut() else { return };
+    let toggle = std::mem::take(&mut lb.toggle_play);
+    let cur = lb.items[lb.index].clone();
+    match &cur.video {
         Some(path) => {
-            if lb.player.as_ref().map(|p| &p.path) != Some(&path) {
-                lb.player = crate::video::VideoPlayer::open(ctx, &path);
+            if lb.player.as_ref().map(|p| &p.path) != Some(path) {
+                lb.player = crate::video::VideoPlayer::open(ctx, path);
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space)) {
+            if toggle {
                 if let Some(p) = &lb.player {
                     p.toggle();
                 }
@@ -1282,75 +1754,171 @@ pub fn lightbox_ui(ctx: &egui::Context, lightbox: &mut Option<Lightbox>) {
         }
         None => lb.player = None,
     }
+
+    let poster = egui::Image::from_bytes(cur.uri.clone(), cur.bytes.clone());
+    let native = lb
+        .player
+        .as_ref()
+        .and_then(|p| p.size())
+        .or_else(|| poster.load_for_size(ctx, Vec2::splat(f32::INFINITY)).ok().and_then(|t| t.size()))
+        .filter(|s| s.x > 0.0 && s.y > 0.0);
     let has_strip = lb.items.len() > 1;
-    let strip_w = if has_strip { LIGHTBOX_STRIP_W + 12.0 } else { 0.0 };
-    let area = ctx.content_rect().size() * 0.9 - Vec2::splat(40.0);
-    let main = Vec2::new(area.x - strip_w, area.y);
-    let resp = egui::Modal::new(egui::Id::unique("lightbox")).show(ctx, |ui| {
-        let mut close = false;
-        ui.horizontal_top(|ui| {
-            let cur = lb.items[lb.index].clone();
-            let rect = match (&cur.video, lb.player.as_mut()) {
-                (Some(path), Some(player)) => ui.vertical(|ui| video_view(ui, player, &cur, path, main, has_strip)).inner,
-                _ => {
-                    let image = egui::Image::from_bytes(cur.uri.clone(), cur.bytes.clone()).fit_to_original_size(1.0).max_size(main).sense(Sense::click());
-                    let (rect, _) = ui.allocate_exact_size(if has_strip { main } else { image_size(ui, &image, main) }, Sense::hover());
-                    let r = ui.put(rect, image);
-                    image_menu(&r, &cur);
-                    play_badge(ui, &r, &cur);
-                    if r.clicked() {
-                        match &cur.video {
-                            Some(path) => open_video(path),
-                            None => close = true,
-                        }
-                    }
-                    rect
-                }
-            };
-            if has_strip {
-                let w = 22.0;
-                if lb.index > 0 && nav_arrow(ui, rect, true, w).clicked() {
-                    lb.go(-1);
-                }
-                if lb.index + 1 < lb.items.len() && nav_arrow(ui, rect, false, w).clicked() {
-                    lb.go(1);
-                }
-                ui.painter().text(
-                    rect.center_bottom() + Vec2::new(0.0, -6.0),
-                    egui::Align2::CENTER_BOTTOM,
-                    format!("{} / {}", lb.index + 1, lb.items.len()),
-                    egui::FontId::monospace(12.0),
-                    DIM,
-                );
-                ui.separator();
-                carousel(ui, lb, main.y);
+    let strip_w = if has_strip { LIGHTBOX_STRIP_W + LIGHTBOX_PAD } else { 0.0 };
+    let screen = ctx.content_rect();
+    let panel_max = (screen.size() * 0.75).max(Vec2::new(520.0, 400.0).min(screen.size() * 0.95));
+    let stage_max = (panel_max - Vec2::new(strip_w, LIGHTBOX_BAR_H) - Vec2::splat(LIGHTBOX_PAD * 2.0)).max(Vec2::splat(60.0));
+    let fitted = match native {
+        Some(s) => s * (stage_max.x / s.x).min(stage_max.y / s.y).min(if lb.player.is_some() { 2.0 } else { 1.0 }),
+        None => stage_max,
+    };
+    let zoomable = cur.video.is_none() && native.is_some();
+    // Enough to see individual pixels even when a huge image starts out shrunk to fit.
+    lb.max_zoom = if zoomable { native.map_or(1.0, |s| 8.0 * (s.x / fitted.x).max(1.0)) } else { 1.0 };
+    lb.zoom = lb.zoom.clamp(1.0, lb.max_zoom);
+    let drawn = fitted * lb.zoom;
+    // With the strip the panel keeps one size while paging; alone it hugs the image and grows with zoom.
+    let stage_size = if has_strip { stage_max } else { drawn.max(Vec2::new(360.0, 200.0)).min(stage_max) };
+    let panel_size = stage_size + Vec2::new(strip_w, LIGHTBOX_BAR_H) + Vec2::splat(LIGHTBOX_PAD * 2.0);
+
+    let id = egui::Id::unique("lightbox");
+    let area = egui::Area::new(id)
+        .kind(egui::UiKind::Modal)
+        .sense(Sense::hover())
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.center() - panel_size / 2.0);
+    let resp = egui::Modal::new(id).area(area).frame(Frame::NONE).show(ctx, |ui| {
+        // Everything is placed by rect on top of this, so whatever isn't a control closes the lightbox.
+        let (panel, bg) = ui.allocate_exact_size(panel_size, Sense::click());
+        ui.painter().rect(panel, 8, ui.visuals().window_fill, ui.visuals().window_stroke, egui::StrokeKind::Inside);
+        let inner = panel.shrink(LIGHTBOX_PAD);
+        let stage = egui::Rect::from_min_size(inner.min, stage_size);
+        let bar = egui::Rect::from_min_size(stage.left_bottom(), Vec2::new(stage_size.x, LIGHTBOX_BAR_H));
+
+        match (&cur.video, lb.player.as_mut()) {
+            (Some(path), Some(player)) => video_view(ui, player, &cur, path, egui::Rect::from_center_size(stage.center(), fitted), bar),
+            _ => image_view(ui, lb, &cur, &poster, stage, bar, drawn, zoomable, native),
+        }
+        if has_strip {
+            let w = 22.0;
+            if lb.index > 0 && nav_arrow(ui, stage, true, w).clicked() {
+                lb.go(-1);
             }
-        });
-        close
+            if lb.index + 1 < lb.items.len() && nav_arrow(ui, stage, false, w).clicked() {
+                lb.go(1);
+            }
+            let strip = egui::Rect::from_min_max(egui::pos2(inner.right() - LIGHTBOX_STRIP_W, inner.top()), inner.max);
+            ui.painter().text(
+                strip.center_top(),
+                egui::Align2::CENTER_TOP,
+                format!("{} / {}", lb.index + 1, lb.items.len()),
+                egui::FontId::monospace(12.0),
+                DIM,
+            );
+            carousel(ui, lb, strip.with_min_y(strip.top() + 22.0));
+        }
+        bg.clicked()
     });
-    if resp.inner || resp.should_close() {
+    // A click that dismisses an open right-click menu shouldn't take the lightbox with it.
+    if (resp.inner || resp.backdrop_response.clicked()) && !resp.any_popup_open {
         *lightbox = None;
     }
 }
 
 const LIGHTBOX_STRIP_W: f32 = 140.0;
-const VIDEO_BAR_H: f32 = 34.0;
+const LIGHTBOX_PAD: f32 = 12.0;
+/// Controls under the media: video transport or image zoom.
+const LIGHTBOX_BAR_H: f32 = 34.0;
 
-/// The playing video plus its control bar; returns the video's rect (for the nav arrows).
-fn video_view(ui: &mut Ui, player: &mut crate::video::VideoPlayer, img: &Img, path: &Path, max: Vec2, fill: bool) -> egui::Rect {
-    let area = Vec2::new(max.x, (max.y - VIDEO_BAR_H).max(60.0));
-    let poster = egui::Image::from_bytes(img.uri.clone(), img.bytes.clone());
-    let native = player.size().or_else(|| poster.load_and_calc_size(ui, Vec2::splat(f32::INFINITY)));
-    let fitted = native.map(|s| s * (area.x / s.x).min(area.y / s.y).min(2.0)).unwrap_or(area);
-    let (outer, resp) = ui.allocate_exact_size(if fill { area } else { fitted }, Sense::click());
-    let rect = egui::Rect::from_center_size(outer.center(), fitted.min(outer.size()));
-    ui.painter().rect_filled(outer, 4, Color32::BLACK);
+/// The image in `stage`: wheel zooms at the cursor, drag pans, double-click toggles full size.
+#[allow(clippy::too_many_arguments)]
+fn image_view(
+    ui: &mut Ui,
+    lb: &mut Lightbox,
+    img: &Img,
+    image: &egui::Image,
+    stage: egui::Rect,
+    bar: egui::Rect,
+    drawn: Vec2,
+    zoomable: bool,
+    native: Option<Vec2>,
+) {
+    let slack = ((drawn - stage.size()) / 2.0).max(Vec2::ZERO);
+    lb.pan = lb.pan.clamp(-slack, slack);
+    let rect = egui::Rect::from_center_size(stage.center() + lb.pan, drawn);
+    let r = ui.interact(rect.intersect(stage), ui.scope_id().with(("lightbox_image", lb.index)), Sense::click_and_drag());
+    let mut clipped = ui.new_child(egui::UiBuilder::new().max_rect(stage));
+    clipped.shrink_clip_rect(stage);
+    image.paint_at(&clipped, rect);
+    image_menu(&r, img);
+    if let Some(path) = &img.video {
+        play_badge(ui, &r, img);
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            open_video(path);
+        }
+        return;
+    }
+    if !zoomable {
+        return;
+    }
+
+    // Screen pixels per image pixel, so 100% is pixel-for-pixel.
+    let scale = native.map_or(1.0, |s| drawn.x / s.x) * ui.ctx().pixels_per_point();
+    let before = (lb.zoom, lb.pan);
+    if ui.rect_contains_pointer(stage) {
+        let (wheel, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
+        let factor = (wheel / 200.0).exp() * pinch;
+        if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|_| factor != 1.0) {
+            lb.zoom_by(factor, p - stage.center());
+        }
+    }
+    if r.dragged_by(egui::PointerButton::Primary) {
+        lb.pan += r.drag_delta();
+    }
+    if r.double_clicked() {
+        if lb.zoom > 1.01 {
+            lb.reset_zoom();
+        } else {
+            let to_full = 1.0 / scale;
+            let at = r.interact_pointer_pos().unwrap_or(stage.center()) - stage.center();
+            lb.zoom_by(if to_full > 1.2 { to_full } else { 2.5 }, at);
+        }
+    }
+    let can_pan = slack != Vec2::ZERO;
+    r.on_hover_cursor(match (can_pan, ui.input(|i| i.pointer.primary_down())) {
+        (true, true) => egui::CursorIcon::Grabbing,
+        (true, false) => egui::CursorIcon::Grab,
+        _ => egui::CursorIcon::ZoomIn,
+    });
+
+    let group = egui::Rect::from_center_size(bar.center() + Vec2::new(0.0, 3.0), Vec2::new(150.0, 26.0));
+    // Swallows near misses between the buttons.
+    ui.interact(group, ui.scope_id().with("lightbox_zoom_bar"), Sense::click());
+    let cell = |k: f32, w: f32| egui::Rect::from_min_size(group.min + Vec2::new(k, 0.0), Vec2::new(w, group.height()));
+    if ui.put(cell(0.0, 32.0), egui::Button::new("−")).on_hover_text("Zoom out (-)").clicked() {
+        lb.zoom_by(1.0 / ZOOM_STEP, Vec2::ZERO);
+    }
+    let percent = RichText::new(format!("{:.0}%", scale * 100.0)).monospace();
+    if ui.put(cell(38.0, 74.0), egui::Button::new(percent)).on_hover_text("Fit to window (0)").clicked() {
+        lb.reset_zoom();
+    }
+    if ui.put(cell(118.0, 32.0), egui::Button::new("+")).on_hover_text("Zoom in (+)").clicked() {
+        lb.zoom_by(ZOOM_STEP, Vec2::ZERO);
+    }
+    if before != (lb.zoom, lb.pan) {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The playing video in `rect` plus its control bar.
+fn video_view(ui: &mut Ui, player: &mut crate::video::VideoPlayer, img: &Img, path: &Path, rect: egui::Rect, bar: egui::Rect) {
+    let resp = ui.interact(rect, ui.scope_id().with("lightbox_video"), Sense::click());
+    ui.painter().rect_filled(rect, 4, Color32::BLACK);
     let failed = player.failed();
     match player.frame(ui.ctx()) {
         Some(tex) if !failed => {
             ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         }
-        _ => poster.paint_at(ui, rect),
+        _ => egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).paint_at(ui, rect),
     }
     if failed {
         ui.painter().text(
@@ -1361,17 +1929,17 @@ fn video_view(ui: &mut Ui, player: &mut crate::video::VideoPlayer, img: &Img, pa
             Color32::WHITE,
         );
     } else if player.paused() {
-        let fake = egui::Response { rect, ..resp.clone() };
-        play_badge(ui, &fake, img);
+        play_badge(ui, &resp, img);
     }
     image_menu(&resp, img);
     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         if failed { open_video(path) } else { player.toggle() }
     }
 
-    ui.horizontal(|ui| {
-        ui.set_width(outer.width());
-        ui.set_height(VIDEO_BAR_H - 6.0);
+    // Swallows near misses around the seek bar.
+    ui.interact(bar, ui.scope_id().with("lightbox_video_bar"), Sense::click());
+    let row = bar.with_min_y(bar.top() + 6.0);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         let playing = !player.paused();
         if ui.button(if playing { "⏸" } else { "▶" }).on_hover_text(if playing { "Pause (space)" } else { "Play (space)" }).clicked() {
             player.toggle();
@@ -1394,12 +1962,6 @@ fn video_view(ui: &mut Ui, player: &mut crate::video::VideoPlayer, img: &Img, pa
             open_video(path);
         }
     });
-    rect
-}
-
-/// The size an image will draw at within `max`, falling back to `max` while it loads.
-fn image_size(ui: &Ui, image: &egui::Image, max: Vec2) -> Vec2 {
-    image.load_and_calc_size(ui, max).unwrap_or(max)
 }
 
 fn open_video(path: &Path) {
@@ -1420,42 +1982,45 @@ fn nav_arrow(ui: &mut Ui, rect: egui::Rect, left: bool, r: f32) -> egui::Respons
 }
 
 /// The vertical strip of every openable item in the pane; clicking one shows it and centers it.
-fn carousel(ui: &mut Ui, lb: &mut Lightbox, height: f32) {
+fn carousel(ui: &mut Ui, lb: &mut Lightbox, strip: egui::Rect) {
     let scroll = std::mem::take(&mut lb.scroll);
     let mut picked = None;
-    egui::ScrollArea::vertical().id_salt("lightbox_strip").max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_width(LIGHTBOX_STRIP_W);
-        ui.spacing_mut().item_spacing.y = 8.0;
-        for (k, img) in lb.items.iter().enumerate() {
-            let r = ui
-                .vertical_centered(|ui| {
-                    ui.add(
-                        egui::Image::from_bytes(img.uri.clone(), img.bytes.clone())
-                            .fit_to_original_size(1.0)
-                            .max_size(Vec2::new(LIGHTBOX_STRIP_W - 8.0, 110.0))
-                            .corner_radius(4)
-                            .sense(Sense::click()),
-                    )
-                })
-                .inner;
-            play_badge(ui, &r, img);
-            if k == lb.index {
-                ui.painter().rect_stroke(r.rect.expand(2.0), 4, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
-                if scroll {
-                    ui.scroll_to_rect(r.rect, Some(egui::Align::Center));
+    // Its own top-down ui: a scroll area lays its contents out in the parent's direction.
+    let builder = egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::top_down(egui::Align::Min));
+    ui.scope_builder(builder, |ui| {
+        let source = egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL;
+        egui::ScrollArea::vertical().id_salt("lightbox_strip").scroll_source(source).auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            // Fixed-size cells, so nothing shifts or overlaps while the images are still loading.
+            let cell = Vec2::new(LIGHTBOX_STRIP_W - 14.0, 86.0);
+            for (k, img) in lb.items.iter().enumerate() {
+                let (rect, r) = ui.allocate_exact_size(cell, Sense::click());
+                if k == lb.index && scroll {
+                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
                 }
-            } else if r.hovered() {
-                ui.painter().rect_stroke(r.rect.expand(2.0), 4, egui::Stroke::new(1.0, Color32::from_gray(0x77)), egui::StrokeKind::Outside);
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                ui.painter().rect_filled(rect, 4, Color32::from_gray(0x14));
+                let image = egui::Image::from_bytes(img.uri.clone(), img.bytes.clone()).corner_radius(3);
+                let inside = rect.shrink(3.0);
+                let size = image.load_for_size(ui.ctx(), inside.size()).ok().and_then(|t| t.size());
+                image.paint_at(ui, size.map_or(inside, |s| image_fit(s, inside)));
+                play_badge(ui, &r, img);
+                if k == lb.index {
+                    ui.painter().rect_stroke(rect, 4, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                } else if r.hovered() {
+                    ui.painter().rect_stroke(rect, 4, egui::Stroke::new(1.0, Color32::from_gray(0x77)), egui::StrokeKind::Inside);
+                }
+                image_menu(&r, img);
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    picked = Some(k);
+                }
             }
-            image_menu(&r, img);
-            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                picked = Some(k);
-            }
-        }
+        });
     });
     if let Some(k) = picked {
-        lb.index = k;
-        lb.scroll = true;
+        lb.select(k);
     }
 }
 
@@ -1478,6 +2043,9 @@ pub struct FileView {
     line: Option<usize>,
     lines: Vec<String>,
     scrolled: bool,
+    /// Highlighted lazily from the top as rows scroll into view, since parser state runs forward.
+    hl: Option<LineHighlighter>,
+    spans: Vec<egui_commonmark_backend::highlight::Spans>,
 }
 
 pub fn take_open_file(ctx: &egui::Context) -> Option<FileView> {
@@ -1510,7 +2078,8 @@ pub fn take_open_file(ctx: &egui::Context) -> Option<FileView> {
         return None;
     }
     let lines = String::from_utf8_lossy(&bytes).lines().map(|l| l.replace('\t', "    ")).collect();
-    Some(FileView { path, line, lines, scrolled: false })
+    let hl = lang_for_path(&path.to_string_lossy()).and_then(|l| LineHighlighter::new(&l));
+    Some(FileView { path, line, lines, scrolled: false, hl, spans: Vec::new() })
 }
 
 /// Opens a local page in Chrome, falling back to the default browser if Chrome isn't installed.
@@ -1559,6 +2128,16 @@ pub fn file_viewer_ui(ctx: &egui::Context, view: &mut Option<FileView>) {
             }
             area.show_rows(ui, row_h, v.lines.len(), |ui, rows| {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                if let Some(hl) = v.hl.as_mut() {
+                    // A long jump catches up over a few frames instead of stalling one.
+                    let goal = rows.end.min(v.spans.len() + 4000);
+                    while v.spans.len() < goal {
+                        v.spans.push(hl.line(&v.lines[v.spans.len()]));
+                    }
+                    if v.spans.len() < rows.end {
+                        ui.ctx().request_repaint();
+                    }
+                }
                 for k in rows {
                     let target = v.line == Some(k + 1);
                     let mut job = egui::text::LayoutJob::default();
@@ -1568,7 +2147,14 @@ pub fn file_viewer_ui(ctx: &egui::Context, view: &mut Option<FileView>) {
                     if target {
                         format.background = Color32::from_rgb(0x26, 0x4f, 0x78);
                     }
-                    job.append(&v.lines[k], 0.0, format);
+                    match v.spans.get(k) {
+                        Some(spans) if !target => {
+                            for (r, color, italics) in spans {
+                                job.append(&v.lines[k][r.clone()], 0.0, egui::TextFormat { color: *color, italics: *italics, ..format.clone() });
+                            }
+                        }
+                        _ => job.append(&v.lines[k], 0.0, format),
+                    }
                     job.wrap.max_width = f32::INFINITY;
                     ui.add(egui::Label::new(job).extend());
                 }
@@ -1771,4 +2357,118 @@ fn table_ui(ui: &mut Ui, rows: &[Vec<String>]) {
     let bottom = border('└', '┴', '┘');
     job.append(bottom.trim_end(), 0.0, fmt(egui::FontFamily::Monospace, line_color));
     ui.add(egui::Label::new(job).extend());
+}
+
+#[cfg(test)]
+mod lightbox_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, pos2};
+
+    struct Rig {
+        ctx: egui::Context,
+        lb: Option<Lightbox>,
+        time: f64,
+    }
+
+    impl Rig {
+        fn new(count: usize) -> Self {
+            let ctx = egui::Context::default();
+            egui_extras::install_image_loaders(&ctx);
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(1200, 300).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let items: Vec<Img> = (0..count).map(|_| Img::from_bytes(png.get_ref().clone(), "png")).collect();
+            let mut lb = Lightbox::new(items[0].clone());
+            lb.items = items;
+            let mut rig = Self { ctx, lb: Some(lb), time: 0.0 };
+            // Images decode on worker threads.
+            for _ in 0..40 {
+                rig.frame(vec![]);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            rig
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let lb = &mut self.lb;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                lightbox_keys(ui.ctx(), lb);
+                lightbox_ui(ui.ctx(), lb);
+            });
+            out.textures_delta.clear();
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.time += 1.0;
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.frame(vec![]);
+        }
+
+        fn key(&mut self, key: egui::Key) {
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+            self.frame(vec![]);
+        }
+    }
+
+    // On a 1600x1000 screen the panel is 1200x750, spanning (200,125)..(1400,875).
+    const IMAGE: Pos2 = pos2(700.0, 480.0);
+    const LETTERBOX: Pos2 = pos2(700.0, 200.0);
+    const STRIP_X: f32 = 1300.0;
+
+    #[test]
+    fn clicking_off_the_media_closes() {
+        for (pos, open) in [(IMAGE, true), (LETTERBOX, false), (pos2(204.0, 500.0), false), (pos2(50.0, 50.0), false), (pos2(230.0, 480.0), true)] {
+            let mut rig = Rig::new(3);
+            rig.click(pos);
+            assert_eq!(rig.lb.is_some(), open, "click at {pos:?}");
+        }
+    }
+
+    #[test]
+    fn strip_items_are_separate() {
+        let mut rig = Rig::new(3);
+        // Below the counter: 86pt cells, 8pt apart.
+        for (k, y) in [(1, 300.0), (2, 390.0), (0, 200.0)] {
+            rig.click(pos2(STRIP_X, y));
+            assert_eq!(rig.lb.as_ref().map(|l| l.index), Some(k));
+        }
+        rig.click(pos2(STRIP_X, 700.0));
+        assert!(rig.lb.is_none(), "empty strip space closes");
+    }
+
+    #[test]
+    fn wheel_zooms_drag_pans_paging_resets() {
+        let mut rig = Rig::new(3);
+        rig.frame(vec![Event::PointerMoved(IMAGE)]);
+        let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, 300.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE };
+        rig.frame(vec![wheel]);
+        for _ in 0..20 {
+            rig.frame(vec![]);
+        }
+        let zoom = rig.lb.as_ref().unwrap().zoom;
+        assert!(zoom > 2.0, "zoom {zoom}");
+        let before = rig.lb.as_ref().unwrap().pan;
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let to = IMAGE + Vec2::new(-80.0, 0.0);
+        rig.frame(vec![button(IMAGE, true)]);
+        rig.frame(vec![Event::PointerMoved(to)]);
+        rig.frame(vec![button(to, false)]);
+        assert!(rig.lb.as_ref().unwrap().pan.x < before.x - 40.0);
+        rig.key(egui::Key::ArrowRight);
+        let lb = rig.lb.as_ref().unwrap();
+        assert_eq!((lb.index, lb.zoom), (1, 1.0));
+        rig.key(egui::Key::Plus);
+        assert!(rig.lb.as_ref().unwrap().zoom > 1.2);
+        rig.key(egui::Key::Num0);
+        assert_eq!(rig.lb.as_ref().unwrap().zoom, 1.0);
+    }
 }

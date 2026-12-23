@@ -107,6 +107,14 @@ impl VideoPlayer {
         }
     }
 
+    pub fn set_playing(&self, playing: bool) {
+        if playing == self.paused() {
+            unsafe {
+                let _ = if playing { self.engine.Play() } else { self.engine.Pause() };
+            }
+        }
+    }
+
     pub fn time(&self) -> f64 {
         unsafe { self.engine.GetCurrentTime() }
     }
