@@ -33,6 +33,34 @@ const PALETTE: [[u8; 3]; 7] = [
     [0xad, 0x14, 0x57],
 ];
 const PANE_LABELS: [&str; 4] = ["p1", "p2", "p4", "p3"];
+/// Panes shown at once; a tab holds one or more pages of this many.
+const PAGE: usize = 4;
+/// Width of each page number on a tab with more than one page.
+const PAGE_CHIP_W: f32 = 20.0;
+
+/// Where a pane sits: "p1" on the first page, "page 2 p1" on later ones.
+fn place(i: usize) -> String {
+    match i / PAGE {
+        0 => PANE_LABELS[i].to_string(),
+        page => format!("page {} {}", page + 1, PANE_LABELS[i % PAGE]),
+    }
+}
+
+/// The pane order after some started or stopped working: starters go to the very front, and ones
+/// that just finished go right behind everything still working, ahead of the longer-idle panes.
+fn queue_order(was: &[bool], now: &[bool]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..now.len()).collect();
+    for i in (0..now.len()).rev().filter(|&i| now[i] && !was[i]) {
+        order.retain(|&j| j != i);
+        order.insert(0, i);
+    }
+    for i in (0..now.len()).rev().filter(|&i| was[i] && !now[i]) {
+        order.retain(|&j| j != i);
+        let at = order.iter().rposition(|&j| now[j]).map_or(0, |p| p + 1);
+        order.insert(at, i);
+    }
+    order
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 struct TabConfig {
@@ -170,6 +198,23 @@ struct Pane {
     seen_sends: u64,
     /// The message box's widget id, once it has been drawn.
     input_id: Option<egui::Id>,
+    /// Identifies the pane within its tab wherever sorting moves it, so its widgets keep their
+    /// focus, cursor and scroll position.
+    slot: usize,
+    /// Whether it was working when the panes were last sorted.
+    was_working: bool,
+}
+
+impl Pane {
+    /// Mid-turn, or about to start on a queued prompt.
+    fn working(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.status == Status::Busy || (s.status == Status::Idle && s.queued_count() > 0))
+    }
+
+    /// Nothing here that removing the pane would lose.
+    fn vacant(&self) -> bool {
+        self.session.is_none() && self.attachments.is_empty() && self.inp.text.trim().is_empty()
+    }
 }
 
 struct Derived {
@@ -181,7 +226,9 @@ struct Derived {
 
 struct Tab {
     cfg: TabConfig,
+    /// Every page's panes in queue order, `PAGE` to a page.
     panes: Vec<Pane>,
+    /// Index into `panes`; the page shown is always the one holding it.
     focused: usize,
     zoomed: Option<usize>,
     recent: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<crate::session::PastSession>>>>>,
@@ -190,14 +237,93 @@ struct Tab {
 
 impl Tab {
     fn new(cfg: TabConfig) -> Self {
-        let panes = (0..4)
+        let panes: Vec<Pane> = (0..cfg.sessions.len().max(1).next_multiple_of(PAGE))
             .map(|i| Pane {
+                slot: i,
                 saved_id: cfg.sessions.get(i).cloned().flatten().filter(|id| transcript_exists(id)),
                 ..Default::default()
             })
             .collect();
-        let focused = cfg.focused.min(3);
+        let focused = cfg.focused.min(panes.len() - 1);
         Self { cfg, panes, focused, zoomed: None, recent: None, recent_at: None }
+    }
+
+    fn page(&self) -> usize {
+        self.focused / PAGE
+    }
+
+    fn pages(&self) -> usize {
+        self.panes.len() / PAGE
+    }
+
+    fn set_page(&mut self, page: usize) {
+        self.focused = page.min(self.pages() - 1) * PAGE + self.focused % PAGE;
+        if self.zoomed.is_some() {
+            self.zoomed = Some(self.focused);
+        }
+    }
+
+    fn grow(&mut self) {
+        for _ in 0..PAGE {
+            let slot = (0..).find(|n| self.panes.iter().all(|p| p.slot != *n)).expect("a free slot number");
+            self.panes.push(Pane { slot, ..Default::default() });
+        }
+    }
+
+    fn add_page(&mut self) {
+        self.grow();
+        self.zoomed = None;
+        self.focused = self.panes.len() - PAGE;
+    }
+
+    /// Whether the open panes would fit on one page fewer.
+    fn can_remove_page(&self) -> bool {
+        self.pages() > 1 && self.panes.iter().filter(|p| p.vacant()).count() >= PAGE
+    }
+
+    /// Drop a page's worth of empty panes, the last ones first; the rest close up.
+    fn remove_page(&mut self) {
+        if !self.can_remove_page() {
+            return;
+        }
+        let (focused, zoomed) = self.held_slots();
+        for _ in 0..PAGE {
+            if let Some(i) = self.panes.iter().rposition(Pane::vacant) {
+                self.panes.remove(i);
+            }
+        }
+        self.hold_slots(focused, zoomed);
+    }
+
+    fn held_slots(&self) -> (usize, Option<usize>) {
+        (self.panes[self.focused].slot, self.zoomed.map(|z| self.panes[z].slot))
+    }
+
+    /// Point focus and zoom back at the same panes after they moved.
+    fn hold_slots(&mut self, focused: usize, zoomed: Option<usize>) {
+        let find = |slot: usize| self.panes.iter().position(|p| p.slot == slot);
+        let (f, z) = (find(focused), zoomed.and_then(find));
+        self.focused = f.unwrap_or(self.focused.min(self.panes.len() - 1));
+        self.zoomed = z;
+    }
+
+    /// Reorder panes that started or finished working (see `queue_order`). Focus stays on the same
+    /// pane, so the page shown follows it. Returns whether anything changed.
+    fn sort_panes(&mut self) -> bool {
+        let now: Vec<bool> = self.panes.iter().map(Pane::working).collect();
+        // A pane closed mid-turn didn't finish; it just stays where it is, empty.
+        let was: Vec<bool> = self.panes.iter().map(|p| p.was_working && p.session.is_some()).collect();
+        for (p, now) in self.panes.iter_mut().zip(&now) {
+            p.was_working = *now;
+        }
+        if was == now {
+            return false;
+        }
+        let (focused, zoomed) = self.held_slots();
+        let mut old: Vec<Option<Pane>> = std::mem::take(&mut self.panes).into_iter().map(Some).collect();
+        self.panes = queue_order(&was, &now).into_iter().filter_map(|i| old[i].take()).collect();
+        self.hold_slots(focused, zoomed);
+        true
     }
 
     fn recent_sessions(&mut self, ctx: &egui::Context) -> Option<Vec<crate::session::PastSession>> {
@@ -359,7 +485,7 @@ impl App {
             .flat_map(|t| {
                 (0..t.panes.len())
                     .filter(|&i| t.cfg.running.get(i).copied().unwrap_or(false) && t.panes[i].saved_id.is_some())
-                    .map(move |i| format!("{} · {}", t.cfg.name, PANE_LABELS[i]))
+                    .map(move |i| format!("{} · {}", t.cfg.name, place(i)))
             })
             .collect();
         let mut clicked = None;
@@ -440,7 +566,7 @@ impl App {
                 }
                 let resume = tab.panes[pi].saved_id.is_some();
                 let running = resume && tab.cfg.running.get(pi).copied().unwrap_or(false);
-                log!("startup: reopening {} {} (resume {resume}, running {running})", tab.cfg.name, PANE_LABELS[pi]);
+                log!("startup: reopening {} {} (resume {resume}, running {running})", tab.cfg.name, place(pi));
                 self.active = ti;
                 self.apply(pi, PaneAction::Start { resume }, ctx);
                 if running && let Some(s) = self.tabs[ti].panes[pi].session.as_mut() {
@@ -460,7 +586,7 @@ impl App {
         let mut out = Vec::new();
         for tab in &self.tabs {
             for (pi, p) in tab.panes.iter().enumerate() {
-                let who = format!("{} · {}", tab.cfg.name, PANE_LABELS[pi]);
+                let who = format!("{} · {}", tab.cfg.name, place(pi));
                 if let Some(why) = p.session.as_ref().and_then(|s| s.busy_reason()) {
                     out.push(format!("{who} is {why}"));
                 }
@@ -640,6 +766,9 @@ impl App {
         for th in &h.tabs {
             let Some(ti) = self.tabs.iter().position(|t| t.cfg.id == th.id) else { continue };
             self.active = ti;
+            while self.tabs[ti].panes.len() < th.panes.len() {
+                self.tabs[ti].grow();
+            }
             for (pi, ph) in th.panes.iter().enumerate().take(self.tabs[ti].panes.len()) {
                 let pane = &mut self.tabs[ti].panes[pi];
                 pane.inp.text = ph.draft.clone();
@@ -662,7 +791,7 @@ impl App {
             }
             let tab = &mut self.tabs[ti];
             tab.focused = th.focused.min(tab.panes.len() - 1);
-            tab.zoomed = th.zoomed;
+            tab.zoomed = th.zoomed.filter(|&z| z < tab.panes.len());
         }
         self.active = h
             .tabs
@@ -715,10 +844,13 @@ impl App {
 
     fn poll_sessions(&mut self, ctx: &egui::Context, minimized: bool, window_focused: bool) {
         let mut needs_attention = false;
+        // Hold panes still while a mouse button is down, so none moves mid-click or mid-selection.
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
         for (ti, tab) in self.tabs.iter_mut().enumerate() {
+            let page = tab.page();
             for (pi, pane) in tab.panes.iter_mut().enumerate() {
                 let Some(s) = pane.session.as_mut() else { continue };
-                s.set_visible(!minimized && ti == self.active && tab.zoomed.is_none_or(|z| z == pi));
+                s.set_visible(!minimized && ti == self.active && tab.zoomed.map_or(pi / PAGE == page, |z| z == pi));
                 let before = s.session_id.clone();
                 let was_unseen = s.unseen;
                 let was_busy = s.status == Status::Busy;
@@ -736,6 +868,9 @@ impl App {
                 if s.status == Status::Busy {
                     s.unseen = false;
                 }
+            }
+            if !pointer_down && tab.sort_panes() {
+                self.dirty = true;
             }
         }
         if needs_attention && (minimized || !window_focused) {
@@ -779,12 +914,14 @@ impl App {
         let tab = &mut self.tabs[self.active];
         if pane_next || pane_prev || pane_down || pane_up {
             let f = tab.focused;
+            // Left and right run on through every page; up and down stay on this one.
+            let n = tab.panes.len();
             tab.focused = if pane_next {
-                (f + 1) % 4
+                (f + 1) % n
             } else if pane_prev {
-                (f + 3) % 4
+                (f + n - 1) % n
             } else {
-                (f + 2) % 4
+                f / PAGE * PAGE + (f + 2) % PAGE
             };
             if tab.zoomed.is_some() {
                 tab.zoomed = Some(tab.focused);
@@ -810,8 +947,20 @@ impl App {
         let next = next || page_next;
         let prev = prev || page_prev;
         if next || prev {
+            // Step through the tab's pages before moving on to the next tab.
             let n = self.tabs.len();
-            self.active = if next { (self.active + 1) % n } else { (self.active + n - 1) % n };
+            let (page, pages) = (self.tabs[self.active].page(), self.tabs[self.active].pages());
+            if next && page + 1 < pages {
+                self.tabs[self.active].set_page(page + 1);
+            } else if prev && page > 0 {
+                self.tabs[self.active].set_page(page - 1);
+            } else if next {
+                self.active = (self.active + 1) % n;
+                self.tabs[self.active].set_page(0);
+            } else {
+                self.active = (self.active + n - 1) % n;
+                self.tabs[self.active].set_page(usize::MAX);
+            }
             self.focus_input = true;
             self.dirty = true;
         }
@@ -967,6 +1116,7 @@ impl App {
     fn tab_bar(&mut self, ui: &mut Ui) {
         let mut select = None;
         let mut add = false;
+        let chips_w = |tab: &Tab| if tab.pages() > 1 { tab.pages() as f32 * PAGE_CHIP_W + 4.0 } else { 0.0 };
         self.tab_rects.clear();
         self.tab_bar_rect = ui.max_rect();
         ui.horizontal(|ui| {
@@ -981,7 +1131,7 @@ impl App {
                 .map(|(i, tab)| {
                     let label = format!("{} {}", i + 1, tab.cfg.name);
                     let w = ui.painter().layout_no_wrap(label, tab_font.clone(), Color32::WHITE).size().x;
-                    (w + 40.0).max(150.0)
+                    (w + 40.0).max(150.0) + chips_w(tab)
                 })
                 .collect();
             let mut budget = ui.available_width()
@@ -1008,7 +1158,7 @@ impl App {
                 let base = Color32::from_rgb(r, g, b);
                 let label = format!("{} {}", i + 1, tab.cfg.name);
                 let galley = ui.painter().layout_no_wrap(label, tab_font.clone(), Color32::PLACEHOLDER);
-                let width = natural[i].min(cap).max(MIN_TAB_W);
+                let width = natural[i].min(cap).max(MIN_TAB_W + chips_w(tab));
                 let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click_and_drag());
                 self.tab_rects.push(rect);
                 // The selected tab stands taller, in full colour under a white cap; the rest sit back.
@@ -1034,17 +1184,64 @@ impl App {
                     ui.painter().circle_filled(pos2(text_x + 3.0, rect.center().y), 3.5, DONE);
                     text_x += 12.0;
                 }
-                let text_clip = Rect::from_min_max(rect.min, pos2(rect.right() - 10.0, rect.bottom()));
+                let chips_left = rect.right() - 6.0 - chips_w(tab);
+                let text_clip = Rect::from_min_max(rect.min, pos2(chips_left - 4.0, rect.bottom()));
                 ui.painter()
                     .with_clip_rect(text_clip.intersect(ui.clip_rect()))
                     .galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, text_color);
-                if resp.double_clicked() {
+                let mut on_page = None;
+                if tab.pages() > 1 {
+                    for page in 0..tab.pages() {
+                        let left = chips_left + page as f32 * PAGE_CHIP_W;
+                        let chip = Rect::from_min_size(pos2(left, rect.top() + 3.0), vec2(PAGE_CHIP_W, rect.height() - 3.0));
+                        let over = |p: Option<egui::Pos2>| p.is_some_and(|p| chip.contains(p));
+                        if over(resp.interact_pointer_pos()) {
+                            on_page = Some(page);
+                        }
+                        let shown = page == tab.page();
+                        let box_rect = Rect::from_center_size(chip.center(), vec2(PAGE_CHIP_W - 2.0, 18.0));
+                        if shown || over(resp.hover_pos()) {
+                            ui.painter().rect_filled(box_rect, 3, Color32::from_black_alpha(if shown { 120 } else { 60 }));
+                        }
+                        let panes = &tab.panes[page * PAGE..(page + 1) * PAGE];
+                        let color = if shown { text_color } else { text_color.gamma_multiply(0.75) };
+                        ui.painter().text(box_rect.center(), Align2::CENTER_CENTER, page + 1, FontId::proportional(11.5), color);
+                        let dot = if panes.iter().any(Pane::working) {
+                            Some(ACCENT)
+                        } else if panes.iter().any(|p| p.session.as_ref().is_some_and(|s| s.unseen)) {
+                            Some(DONE)
+                        } else {
+                            None
+                        };
+                        if let Some(c) = dot {
+                            ui.painter().circle_filled(box_rect.right_top() + vec2(-3.0, 3.0), 2.5, c);
+                        }
+                    }
+                }
+                if let Some(page) = on_page.filter(|_| resp.clicked()) {
+                    tab.set_page(page);
+                    select = Some(i);
+                } else if resp.double_clicked() {
                     self.settings = Some((i, tab.cfg.clone()));
                     select = Some(i);
                 } else if resp.clicked() {
                     select = Some(i);
                 }
                 resp.on_hover_text(tab.cfg.cwd.display().to_string()).context_menu(|ui| {
+                    if ui.button("Add page").on_hover_text("Four more panes in this folder").clicked() {
+                        tab.add_page();
+                        select = Some(i);
+                        ui.close();
+                    }
+                    if tab.pages() > 1 {
+                        let remove = ui.add_enabled(tab.can_remove_page(), egui::Button::new("Remove page"));
+                        let remove = remove.on_hover_text("Removes four empty panes; open ones stay");
+                        if remove.on_disabled_hover_text("Close some panes first: the open ones wouldn't fit on one page fewer").clicked() {
+                            tab.remove_page();
+                            self.dirty = true;
+                            ui.close();
+                        }
+                    }
                     if ui.button("Tab settings…").clicked() {
                         self.settings = Some((i, tab.cfg.clone()));
                         ui.close();
@@ -1309,11 +1506,12 @@ impl App {
             None => {
                 let w = (area.width() - GAP) / 2.0;
                 let h = (area.height() - GAP) / 2.0;
-                (0..4)
+                let first = tab.page() * PAGE;
+                (0..PAGE)
                     .map(|i| {
                         let x = area.left() + (i % 2) as f32 * (w + GAP);
                         let y = area.top() + (i / 2) as f32 * (h + GAP);
-                        (i, Rect::from_min_size(pos2(x, y), vec2(w, h)))
+                        (first + i, Rect::from_min_size(pos2(x, y), vec2(w, h)))
                     })
                     .collect()
             }
@@ -1334,7 +1532,8 @@ impl App {
             if released_at.is_some_and(|p| rect.contains(p)) {
                 self.click_refocus = true;
             }
-            let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("pane", self.tabs[self.active].cfg.id, i)));
+            let tab = &self.tabs[self.active];
+            let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("pane", tab.cfg.id, tab.panes[i].slot)));
             child.set_clip_rect(rect);
             let tab = &mut self.tabs[self.active];
             let before = (tab.cfg.history.len(), tab.cfg.history.last().cloned());
@@ -1394,9 +1593,11 @@ impl App {
             PaneAction::Start { resume } => {
                 let pane = &mut tab.panes[i];
                 let id = if resume { pane.saved_id.clone().filter(|id| transcript_exists(id)) } else { None };
+                // Named by slot, not position, so it stays unique in the tab as panes get sorted.
+                let instance = PANE_LABELS.get(pane.slot).map_or_else(|| format!("p{}", pane.slot + 1), |l| l.to_string());
                 let env = [
                     ("CLAUDE_TAB".to_string(), format!("{}-{}", self.active + 1, tab.cfg.name.replace(' ', ""))),
-                    ("CLAUDE_INSTANCE".to_string(), PANE_LABELS[i].to_string()),
+                    ("CLAUDE_INSTANCE".to_string(), instance),
                 ];
                 let mut session = Session::spawn(&tab.cfg.cwd, id.as_deref(), &args, &env, ctx);
                 if let Some(text) = pane.inp.pending_send.take() {
@@ -1490,7 +1691,7 @@ impl App {
             ui.painter().text(
                 body.left_top() + vec2(4.0, 2.0),
                 Align2::LEFT_TOP,
-                format!("{}  ·  {}", PANE_LABELS[i], tab_cwd.display()),
+                format!("{}  ·  {}", place(i), tab_cwd.display()),
                 FontId::monospace(12.0),
                 DIM,
             );
@@ -1599,16 +1800,16 @@ impl App {
             return overlay_controls(&mut ui, inner, zoomed, false, None, None, None, None, &mut pane.popup);
         };
 
-        let input_id = ui.scope_id().with(("input", tab_id, i));
+        let input_id = ui.scope_id().with(("input", tab_id, pane.slot));
         pane.input_id = Some(input_id);
-        let fh_id = ui.scope_id().with(("footer_h", tab_id, i));
+        let fh_id = ui.scope_id().with(("footer_h", tab_id, pane.slot));
         let footer_h: f32 = ui.data(|d| d.get_temp(fh_id).unwrap_or(48.0));
         let scroll_h = (inner.height() - footer_h - 6.0).max(40.0);
         let verbose = pane.inp.verbose;
         let scroll_down = pane.seen_sends != session.sends;
         pane.seen_sends = session.sends;
         let transcript = egui::ScrollArea::vertical()
-            .id_salt(("scroll", tab_id, i))
+            .id_salt(("scroll", tab_id, pane.slot))
             .max_height(scroll_h)
             .min_scrolled_height(scroll_h)
             .stick_to_bottom(true)
@@ -2133,4 +2334,100 @@ fn instant_wheel(raw: &mut egui::RawInput) {
         }
     }
     raw.events = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(was: [u8; 6], now: [u8; 6]) -> Vec<usize> {
+        queue_order(&was.map(|b| b == 1), &now.map(|b| b == 1))
+    }
+
+    #[test]
+    fn starting_moves_to_the_front() {
+        assert_eq!(order([1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 1, 0]), [4, 0, 1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn finishing_moves_behind_the_working_ones_only() {
+        assert_eq!(order([1, 1, 1, 0, 0, 0], [0, 1, 1, 0, 0, 0]), [1, 2, 0, 3, 4, 5]);
+        assert_eq!(order([1, 0, 0, 0, 0, 0], [0; 6]), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn starting_and_finishing_together() {
+        assert_eq!(order([1, 1, 0, 0, 0, 0], [0, 1, 0, 0, 0, 1]), [5, 1, 0, 2, 3, 4]);
+    }
+
+    #[test]
+    fn page_follows_the_focused_pane() {
+        let mut tab = Tab::new(new_tab_config(std::path::Path::new("C:/x"), 0));
+        tab.add_page();
+        assert_eq!((tab.page(), tab.pages(), tab.focused), (1, 2, 4));
+        let slot = tab.panes[5].slot;
+        tab.focused = 5;
+        tab.panes.rotate_right(3);
+        tab.hold_slots(slot, None);
+        assert_eq!((tab.page(), tab.panes[tab.focused].slot), (0, slot));
+        tab.remove_page();
+        assert_eq!((tab.pages(), tab.can_remove_page()), (1, false));
+        assert!(tab.focused < PAGE);
+    }
+
+    /// Draws one frame of the tab bar and returns where `find` was written, if it was.
+    fn bar_frame(app: &mut App, ctx: &egui::Context, time: &mut f64, events: Vec<egui::Event>, find: &str) -> Option<egui::Pos2> {
+        *time += 0.3;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0))),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::Panel::top("tabs").show(ui, |ui| app.tab_bar(ui));
+        });
+        out.textures_delta.clear();
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == find => Some(t.pos + t.galley.size() / 2.0),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn tab_menu_adds_and_removes_pages() {
+        // SAFETY: no other test reads or writes these.
+        unsafe {
+            std::env::set_var("CLAUDE_GRID_CONFIG", std::env::temp_dir().join("claude-grid-no-such-dir").join("state.json"));
+            std::env::set_var("CLAUDE_GRID_NO_UPDATE", "1");
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None);
+        for i in 0..2 {
+            app.tabs.push(Tab::new(new_tab_config(std::path::Path::new("C:/x"), i)));
+        }
+        let mut time = 0.0;
+        let mut click = |app: &mut App, pos: egui::Pos2, button, find: &str| {
+            time += 1.0;
+            let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            bar_frame(app, &ctx, &mut time, vec![egui::Event::PointerMoved(pos)], "");
+            bar_frame(app, &ctx, &mut time, vec![press(true)], "");
+            bar_frame(app, &ctx, &mut time, vec![press(false)], "");
+            bar_frame(app, &ctx, &mut time, vec![], find)
+        };
+        use egui::PointerButton::{Primary, Secondary};
+        click(&mut app, pos2(5.0, 500.0), Primary, "");
+        let at = app.tab_rects[1].left_center() + vec2(30.0, 0.0);
+        let add = click(&mut app, at, Secondary, "Add page").expect("the menu offers Add page");
+        click(&mut app, add, Primary, "");
+        assert_eq!((app.active, app.tabs[1].pages(), app.tabs[1].page()), (1, 2, 1));
+
+        let first = app.tab_rects[1].right_center() - vec2(6.0 + 4.0 + PAGE_CHIP_W * 1.5, 0.0);
+        click(&mut app, first, Primary, "");
+        assert_eq!((app.tabs[1].page(), app.settings.is_none()), (0, true));
+
+        let remove = click(&mut app, at, Secondary, "Remove page").expect("the menu offers Remove page");
+        click(&mut app, remove, Primary, "");
+        assert_eq!((app.tabs[0].pages(), app.tabs[1].pages()), (1, 1));
+    }
 }

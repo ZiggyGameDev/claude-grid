@@ -10,6 +10,8 @@ Standalone Windows client (Rust + egui) that runs Claude Code sessions in a 2x2 
 - Images from tool results, attached images and image paths Claude mentions show as thumbnails; click to enlarge.
 - `/rewind` picks any earlier prompt (Ctrl+Enter also restores the files Claude changed since); `/btw <question>` asks a side question without interrupting; `/tasks` (or click the ⧉ status) shows background tasks with live output and a stop button; `/mcp reconnect|enable|disable <server>`; Tab completes `/model`, `/color` and `/mcp` arguments.
 - Click a file path in a reply to view it in-app at that line; Ctrl+click a Read/Edit/Write row to view its file.
+- Pages: right-click a tab and choose **Add page** for four more panes in the same folder; click the page numbers on the tab, or use Ctrl+Tab, to switch. **Remove page** drops four empty panes.
+- Panes sort themselves: one that starts working moves to the front, and one that finishes moves right behind those still working. The view follows the focused pane if that puts it on another page.
 - Tabs: double-click to rename, right-click for folder/colour/close, `+` adds a tab from a folder.
 - Closing a pane (x) or the app keeps the session id; "resume last session" continues it.
 
